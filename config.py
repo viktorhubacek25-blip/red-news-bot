@@ -80,6 +80,8 @@ SOURCES = [
     {"name": "GN Komodity", "url": _gnews('(oil OR crude OR OPEC OR gold OR Brent)'), "query": '(oil OR crude OR OPEC OR gold OR Brent)', "trust": 0, "google": True},
     {"name": "GN Trhy & geopolitika", "url": _gnews('(tariffs OR sanctions OR "Treasury yields" OR "dollar" OR "Wall Street" OR selloff)'), "query": '(tariffs OR sanctions OR "Treasury yields" OR "dollar" OR "Wall Street" OR selloff)', "trust": 0, "google": True},
     # Velké tech / AI firmy (hýbou Nasdaqem a S&P 500) – projdou jen zprávy s katalyzátorem, viz COMPANY_WATCH
+    # Šifrování a kyberbezpečnost (prolomení RSA, kvantové počítače, útoky na banky a burzy)
+    {"name": "GN Šifrování & kyber", "url": _gnews('(encryption OR RSA OR cryptography OR cryptographers OR "post-quantum" OR "quantum computer" OR cyberattack OR hackers)'), "query": '(encryption OR RSA OR cryptography OR cryptographers OR "post-quantum" OR "quantum computer" OR cyberattack OR hackers)', "trust": 0, "google": True},
     {"name": "GN Tech & AI", "url": _gnews('(Nvidia OR Apple OR Microsoft OR Alphabet OR Google OR Amazon OR Meta OR Tesla OR Broadcom OR AMD OR TSMC OR OpenAI OR Anthropic)'), "query": '(Nvidia OR Apple OR Microsoft OR Alphabet OR Google OR Amazon OR Meta OR Tesla OR Broadcom OR AMD OR TSMC OR OpenAI OR Anthropic)', "trust": 0, "google": True},
 ]
 
@@ -159,6 +161,14 @@ KEYWORD_GROUPS = [
     (3, [r"\bcuts?\b|\bhikes?\b|\beasing\b|\btightening\b|\bhawkish\b|\bdovish\b|\bpause\b"]),
     # Trump/Bílý dům – samo slabé, v kombinaci s tarify/Fedem silné
     (2, [r"\bTrump\b", r"\bWhite House\b", r"\bXi\b|\bBeijing\b", r"\bPutin\b|\bKremlin\b"]),
+    # Šifrování / kyberbezpečnost – prolomení RSA nebo šifrování by zasáhlo banky, platby i bitcoin
+    (6, [
+        r"\bRSA(-\d+)?\b(?!.*\b(insurance|insurer)\b)|\bQ-Day\b|\bpost-quantum\b|\bcryptograph\w*",
+        r"\b(encryption|encrypted|cipher)\b.*\b(crack|broke|broken|break|breach|compromis|vulnerab|flaw)\w*|\b(crack|broke|broken|break|breach)\w*\b.*\bencryption\b|\bquantum\b.*\b(encryption|crack|break)\w*",
+        r"\bcyber ?attack\w*\b.*\b(bank|exchange|Treasury|Fed|payment|SWIFT|clearing|Nasdaq|NYSE|CME)\w*|\b(bank|exchange|SWIFT|Nasdaq|NYSE|CME)\w*\b.*\b(hack(ed|ers)?|cyber ?attack\w*|ransomware)\b",
+    ]),
+    # Bezpečnostní úřady (samy nestačí)
+    (3, [r"\bBSI\b|\bNSA\b|\bGCHQ\b|\bCISA\b|\bNIST\b|\bcybersecurity agency\b|\bintelligence (agencies|services)\b"]),
     # Blízký východ (ropa)
     (3, [r"\bIran\b|\bIsrael\b|\bHouthis?\b|\bSaudi\b"]),
 ]
@@ -226,6 +236,10 @@ COMPANY_WATCH = {
     "cooldown_hours": 1.5,
 }
 REQUIRE_RELEVANCE += "|" + "|".join(p for _n, p in COMPANY_WATCH["companies"])
+# šifrování / kyber útoky na finanční systém projdou filtrem relevance
+SECURITY_PATTERN = (r"\bRSA-?\d*\b|\bQ-Day\b|\bpost-quantum\b|\bcryptograph\w*|\bencryption\b|\bencrypted\b"
+                    r"|\bquantum comput\w*|\bcyber ?attack\w*|\bransomware\b|\bhack(ed|ers)\b")
+REQUIRE_RELEVANCE += "|" + SECURITY_PATTERN
 
 # Headline s výsledkem dat ("US CPI 3.1% vs 3.0% expected")
 DATA_RELEASE_PATTERN = r"(\bactual\b|\bvs\.?\b|\bversus\b).*(\bexp(ected)?\b|\best(imate)?\b|\bforecast\b|\bconsensus\b|\bprior\b|\bprev(ious)?\b)"
@@ -247,11 +261,14 @@ NEGATIVE_PATTERNS = [
     r"\bapplication\b", r"\bjob opening\b",
 ]
 NEGATIVE_PENALTY = 12
+# Penalizace „bitcoin/crypto“ neplatí, když jde o prolomení šifrování (to by zasáhlo právě bitcoin)
+NEGATIVE_EXEMPT = r"\bRSA-?\d*\b|\bQ-Day\b|\bpost-quantum\b|\bcryptograph\w*|\b(encryption|quantum)\b.*\b(crack|broke|broken|break|breach)\w*"
 
 # Pokračující témata: po odeslání zprávy na téma dalších N hodin nic dalšího k tématu
 # (kromě MUST_SEND). Agentury o jednom příběhu píšou pořád nové titulky, slovní
 # deduplikace je nepozná. (název, regex, hodin)
 TOPIC_COOLDOWNS = [
+    ("Šifrování / RSA", r"\bRSA-?\d*\b|\bQ-Day\b|\bpost-quantum\b|\bcryptograph\w*|\bencryption\b", 2),
     ("Hormuz / tankery / Rudé moře",
      r"\bHormuz\b|\btankers?\b|\bvessels?\b|\bUKMTO\b|\bRed Sea\b|\bHouthis?\b|\b(sea|naval) mines?\b|\bhit(s|ting)? (a |another )?mines?\b",
      12),
@@ -265,6 +282,7 @@ ASSET_TAGS = [
     ("📈 Indexy", r"\bS&P\b|\bNasdaq\b|\bDow\b|\bstocks?\b|\bequit|\bWall Street\b|\bindex\b|\bindices\b|\bVIX\b|\bDAX\b|\bNikkei\b"),
     ("🛢 Komodity", r"\boil\b|\bcrude\b|\bBrent\b|\bWTI\b|\bOPEC\b|\bgold\b|\bsilver\b|\bcopper\b|\bnatural gas\b|\bEIA\b"),
     ("💻 Tech/AI", "|".join(p for _n, p in COMPANY_WATCH["companies"])),
+    ("🔐 Šifrování/kyber", SECURITY_PATTERN),
 ]
 
 # ---------------------------------------------------------------------------
@@ -317,6 +335,7 @@ WEEKLY_NEWS_QUERIES = [
     '(oil OR crude OR OPEC OR gold OR Brent OR copper OR "natural gas")',
     '(tariffs OR sanctions OR "Treasury yields" OR dollar OR "Wall Street" OR stocks)',
     '(Nvidia OR Apple OR Microsoft OR Alphabet OR Amazon OR Meta OR Tesla OR Broadcom OR AMD OR TSMC OR OpenAI OR Anthropic)',
+    '(encryption OR RSA OR cryptography OR "post-quantum" OR cyberattack)',
 ]
 
 # Sledovaná aktiva: (skupina, [(název, Yahoo symbol, Stooq symbol, typ)])
@@ -401,7 +420,7 @@ DAY_DIGEST_MIN_SCORE = 5        # slabší titulky se do souhrnu nedostanou
 DAY_DIGEST_PER_COMPANY = 2      # max. zpráv o jedné firmě (Nvidia, Anthropic…), ať je souhrn pestrý
 # (nadpis, regex, max. počet zpráv) – titulek patří do PRVNÍ kategorie, která sedí (pořadí je důležité)
 DAY_DIGEST_CATEGORIES = [
-    ("💻 AI / tech", "|".join(p for _n, p in COMPANY_WATCH["companies"]) + r"|\bAI\b|\bchips?\b|\bsemiconductors?\b", 5),
+    ("💻 AI / tech", "|".join(p for _n, p in COMPANY_WATCH["companies"]) + r"|\bAI\b|\bchips?\b|\bsemiconductors?\b|" + SECURITY_PATTERN, 5),
     ("🏦 Fed / dolar", r"\bFed\b|\bFed's\b|\bFOMC\b|\bPowell\b|\brate (hike|cut)s?\b|\bTreasur(y|ies)\b|\byields?\b|\bdollar\b|\binflation\b|\bCPI\b|\bPCE\b|\bpayrolls?\b|\bjobs\b|\bGDP\b|\bretail sales\b|\bBessent\b", 3),
     ("🛢 Komodity", r"\boil\b|\bcrude\b|\bBrent\b|\bWTI\b|\bOPEC\b|\bgold\b|\bsilver\b|\bcopper\b|\bnatural gas\b|\btankers?\b|\brefiner\w*", 2),
     ("📈 Akcie", r"\bWall Street\b|\bstocks?\b|\bS&P\b|\bNasdaq\b|\bDow\b|\bVIX\b|\bvolatility\b|\bequit\w*|\bsell-?off\b", 2),

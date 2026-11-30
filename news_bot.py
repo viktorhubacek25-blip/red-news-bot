@@ -53,6 +53,7 @@ FLAGS_I = re.IGNORECASE
 MUST_RE = [re.compile(p, FLAGS_I) for p in C.MUST_SEND]
 GROUPS_RE = [(w, [re.compile(p, FLAGS_I) for p in pats]) for w, pats in C.KEYWORD_GROUPS]
 NEG_RE = [re.compile(p, FLAGS_I) for p in C.NEGATIVE_PATTERNS]
+NEG_EXEMPT_RE = re.compile(C.NEGATIVE_EXEMPT, FLAGS_I) if getattr(C, "NEGATIVE_EXEMPT", None) else None
 DATA_RE = re.compile(C.DATA_RELEASE_PATTERN, FLAGS_I)
 TAGS_RE = [(label, re.compile(p, FLAGS_I)) for label, p in C.ASSET_TAGS]
 TOPICS_RE = [(n, re.compile(p, FLAGS_I), h) for n, p, h in getattr(C, "TOPIC_COOLDOWNS", [])]
@@ -333,7 +334,7 @@ def score_item(item, active_events, relevance=True):
             score += C.CALENDAR_MATCH_BONUS
             reasons.append("kalendář")
             break
-    if any(r.search(t) for r in NEG_RE):
+    if any(r.search(t) for r in NEG_RE) and not (NEG_EXEMPT_RE and NEG_EXEMPT_RE.search(t)):
         score -= C.NEGATIVE_PENALTY
         reasons.append("šum")
     if item.get("trump"):
