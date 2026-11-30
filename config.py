@@ -17,8 +17,17 @@ SCORE_THRESHOLD = 10
 
 # Denní pojistka proti zahlcení: po DAILY_SOFT_CAP zprávách za den projdou už jen zprávy se skóre
 # alespoň SCORE_THRESHOLD_AFTER_CAP.
-DAILY_SOFT_CAP = 10
+DAILY_SOFT_CAP = 6
 SCORE_THRESHOLD_AFTER_CAP = 13
+
+# AI filtr průběžných zpráv: pravidla výše vyberou kandidáty, Claude každého ohodnotí 0–10
+# (jak moc pohne USD / indexy / komoditami / velkými tech akciemi) a pošlou se jen ty nejdůležitější.
+# Zároveň určí 🟢 bullish / 🔴 bearish pro nejvíc dotčené aktivum a přeloží titulek.
+ALERT_AI = True
+ALERT_AI_MODEL = "claude-haiku-5-5"
+ALERT_AI_MIN = 7               # min. hodnocení 0–10 pro odeslání
+ALERT_AI_MIN_AFTER_CAP = 8     # po DAILY_SOFT_CAP zprávách za den
+ALERT_FALLBACK_THRESHOLD = 14  # když AI nefunguje: přísnější práh pravidel
 
 # Neposílat články/squawky s výsledky dat (výsledek přijde jednou jako 📊 zpráva z kalendáře)
 SKIP_DATA_RELEASES = True
@@ -253,7 +262,7 @@ CALENDAR_MATCH_BONUS = 5
 # Tyto vzory skóre výrazně sníží (šum, analýzy, reklama, krypto…)
 NEGATIVE_PATTERNS = [
     r"\bpreview\b", r"\bweek ahead\b", r"\bwhat to (watch|expect)\b", r"\bopinion\b", r"\bcolumn\b",
-    r"\bpodcast\b", r"\bvideo\b", r"^inside\b", r"\bDealBook\b", r"\bfact check\b", r"\bwatch:\b", r"^watch\b", r"\| (Closing Bell|The Close|Bloomberg)\b", r"\bsponsored\b", r"\bbrokers?\b", r"\bwrap\b",
+    r"\bpodcast\b", r"\bvideo\b", r"^inside\b", r"\bDealBook\b", r"\bfact check\b", r"\bcall sheet\b", r",\s*More$", r"^AI Weekly\b", r"\bwatch:\b", r"^watch\b", r"\| (Closing Bell|The Close|Bloomberg)\b", r"\bsponsored\b", r"\bbrokers?\b", r"\bwrap\b",
     r"\brecap\b", r"\bexplainer\b", r"\bnewsletter\b", r"\btechnical analysis\b", r"\btradeCompass\b",
     r"\bbitcoin\b|\bcrypto\b|\bethereum\b", r"\bhow to\b", r"\bcertified\b", r"\bIPO\b",
     r"\bstocks? to (buy|watch)\b", r"\bdividend\b", r"\bmortgage rates? today\b",
@@ -390,7 +399,8 @@ MARKET_VALUE = {
 # za předchozí obchodní den. Tok = změna počtu akcií fondu × NAV (cena podílu).
 # Posílá se ve stejné dny jako ranní 💰 (MARKET_VALUE_MORNING_DAYS), jakmile vyjdou data
 # (SPDR zveřejňuje kolem 7:15). Když data do ETF_FLOWS_WAIT_UNTIL hodin nevyjdou, pošle co má.
-ETF_FLOWS_MORNING = True
+ETF_FLOWS_MORNING = False   # denní ranní zprávu nechceme – jen týdenní (ETF_FLOWS_WEEKLY)
+ETF_FLOWS_WEEKLY = True     # v sobotu (WEEKLY_REPORT_HOUR) součet toků za uplynulý týden
 ETF_FLOWS_WAIT_UNTIL = 11
 # (skupina, [(ticker, zdroj, popis)])
 #   "ssga"          = SPDR / State Street – stahuje se celá historie (funguje hned)
@@ -418,6 +428,16 @@ DAY_DIGEST_HOUR = 23            # místní čas, hodina zavření US trhu je 22:
 DAY_DIGEST_DAYS = [0, 1, 2, 3, 4]
 DAY_DIGEST_MIN_SCORE = 5        # slabší titulky se do souhrnu nedostanou
 DAY_DIGEST_PER_COMPANY = 2      # max. zpráv o jedné firmě (Nvidia, Anthropic…), ať je souhrn pestrý
+# Souhrn s AI: zprávy rozdělené na 🟢 bullish / 🔴 bearish s hodnocením 0–10.
+# Bez AI (chybí klíč / chyba API) přijde souhrn po kategoriích níže.
+DAY_DIGEST_AI = True
+DIGEST_AI_MODEL = "claude-haiku-5-5"
+DAY_DIGEST_AI_MIN = 5           # slabší zprávy do souhrnu nepatří
+DAY_DIGEST_MAX_PER_SIDE = 7     # max. bullish a max. bearish zpráv za den
+DAY_DIGEST_CANDIDATES = 45      # kolik nejlepších titulků dne poslat AI k ohodnocení
+# Týdenní souhrn novinek (v sobotu spolu s týdenním souhrnem): nejsilnější zprávy z denních souhrnů
+WEEK_DIGEST = True
+WEEK_DIGEST_MAX_PER_SIDE = 8
 # (nadpis, regex, max. počet zpráv) – titulek patří do PRVNÍ kategorie, která sedí (pořadí je důležité)
 DAY_DIGEST_CATEGORIES = [
     ("💻 AI / tech", "|".join(p for _n, p in COMPANY_WATCH["companies"]) + r"|\bAI\b|\bchips?\b|\bsemiconductors?\b|" + SECURITY_PATTERN, 5),

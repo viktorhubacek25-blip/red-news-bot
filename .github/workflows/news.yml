@@ -26,11 +26,11 @@ on:
         type: boolean
         default: false
       flows:
-        description: "Poslat ranní 💸 toky investorů do ETF hned"
+        description: "Poslat týdenní 💸 toky investorů do ETF hned"
         type: boolean
         default: false
       digest:
-        description: "Poslat souhrn zpráv dne po kategoriích hned"
+        description: "Poslat souhrn dne (🟢 bullish / 🔴 bearish) hned"
         type: boolean
         default: false
       glossary:

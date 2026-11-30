@@ -497,7 +497,7 @@ def translate(text):
 
 def display_title(item):
     """Vrátí (titulek k zobrazení, originál nebo None)."""
-    tr = translate(item["title"])
+    tr = (item.get("ai") or {}).get("cz") or translate(item["title"])
     if tr != item["title"] and getattr(C, "SHOW_ORIGINAL", False):
         return tr, item["title"]
     return tr, None
@@ -515,15 +515,18 @@ def format_alert(item, score):
         shown = "Trump (Truth Social): " + shown
     tags = asset_tags(item["title"])
     meta = " · ".join(x for x in [html.escape(item["publisher"]), fmt_time(item.get("published"))] if x)
-    lines = [f"🔴 <b>{html.escape(shown)}</b>"]
+    lines = [f"{'🚨' if item.get('ai') else '🔴'} <b>{html.escape(shown)}</b>"]
     if original:
         lines.append(f"<i>{html.escape(original)}</i>")
+    if item.get("ai"):
+        lines.append(ai_badge(item["ai"]))
     if tags:
         lines.append(" · ".join(tags))
     tail = f"<i>{meta}</i>"
     if item.get("link"):
         tail += f' · <a href="{html.escape(item["link"], quote=True)}">otevřít</a>'
-    tail += f" · <i>skóre {score if score < 99 else 'MAX'}</i>"
+    if not item.get("ai"):
+        tail += f" · <i>skóre {score if score < 99 else 'MAX'}</i>"
     lines.append(tail)
     return "\n".join(lines)
 
@@ -848,6 +851,14 @@ def calendar_tasks(st, all_events, local_now, tg, silent):
                 log(f"Ranní 💰 selhalo: {e}")
                 if local_now.hour >= 11:
                     st["value_date"] = today
+        # Tichý ranní snímek iShares fondů (pro týdenní součet toků), jednou denně po 8:00
+        if (getattr(C, "ETF_FLOWS_WEEKLY", False) and local_now.hour >= 8
+                and st.get("etf_snap_date") != today):
+            try:
+                etf_histories(st)
+                st["etf_snap_date"] = today
+            except Exception as e:  # noqa: BLE001
+                log(f"Snímek ETF selhal: {e}")
         # Ranní 💸 toky do ETF (čeká, až SPDR zveřejní data – obvykle kolem 7:15)
         if (getattr(C, "ETF_FLOWS_MORNING", False) and local_now.hour >= C.DAILY_SUMMARY_HOUR
                 and st.get("flows_date") != today and st.get("value_date") == today
@@ -870,7 +881,7 @@ def calendar_tasks(st, all_events, local_now, tg, silent):
         if msg is None or tg.send(msg, silent=silent):
             st["evening_date"] = today
             # Snímek iShares fondů (záloha, kdyby ranní stažení selhalo)
-            if getattr(C, "ETF_FLOWS_MORNING", False):
+            if getattr(C, "ETF_FLOWS_MORNING", False) or getattr(C, "ETF_FLOWS_WEEKLY", False):
                 try:
                     etf_histories(st)
                 except Exception as e:  # noqa: BLE001
@@ -898,7 +909,7 @@ def calendar_tasks(st, all_events, local_now, tg, silent):
             and st.get("digest_date") != today
             and local_now.weekday() in getattr(C, "DAY_DIGEST_DAYS", [0, 1, 2, 3, 4])):
         try:
-            msg = day_digest_text(local_now)
+            msg = day_digest(st, local_now)
             if msg is None or tg.send(msg, silent=silent):
                 st["digest_date"] = today
         except Exception as e:  # noqa: BLE001
@@ -1338,6 +1349,75 @@ def call_claude(prompt, max_tokens=1800, model=None, effort=None, timeout=90):
     return None
 
 
+AI_RATE_PROMPT = """You rate financial news headlines for a trader who trades the US dollar (DXY, EUR/USD), \
+US stock indices (S&P 500, Nasdaq, Dow), commodities (gold, silver, oil, copper, natural gas) and big US \
+tech/AI stocks (e.g. Nvidia).
+
+For each headline return an object with:
+- "i": the headline number
+- "impact": integer 0-10, how much the news can move those markets.
+  9-10 = rare market-wide shock (surprise Fed decision, war escalation hitting oil supply, systemic financial \
+event, confirmed break of widely used encryption).
+  7-8 = clearly market-moving (big surprise in key US data, major regulatory/legal action against a megacap, \
+OPEC+ decision, new major tariffs, central bank chief signalling a policy change).
+  5-6 = relevant but moderate.
+  0-4 = routine news, commentary, analysis, previews, newsletters/roundups ("Morning Call", "More"), \
+opinion, human-interest stories, repeats, rumours without substance.
+- "dir": "bull", "bear" or "neutral" - the direction for the asset in "asset".
+- "asset": the single most affected asset, short, in Czech (e.g. "USD", "S&P 500", "Nasdaq", "zlato", \
+"ropa", "Nvidia", "bitcoin").
+- "cz": the headline translated into natural, concise Czech (keep names and tickers).
+
+Return ONLY a JSON array, no other text.
+
+Headlines:
+"""
+
+
+def ai_rate(items, model=None):
+    """Claude ohodnotí titulky: [{impact, dir, asset, cz}] ve stejném pořadí (None = AI nedostupná)."""
+    if not items:
+        return []
+    lines = []
+    for n, it in enumerate(items):
+        when = fmt_time(it.get("published")) if it.get("published") else ""
+        src = it.get("publisher") or it.get("source") or ""
+        lines.append(f"{n}. [{src}{', ' + when if when else ''}] {it['title'][:300]}")
+    text = call_claude(AI_RATE_PROMPT + "\n".join(lines), max_tokens=min(8000, 220 * len(items) + 200),
+                       model=model or getattr(C, "ALERT_AI_MODEL", "claude-haiku-5-5"))
+    if not text:
+        return None
+    try:
+        arr = json.loads(text[text.index("["):text.rindex("]") + 1])
+    except (ValueError, json.JSONDecodeError) as e:
+        log(f"AI hodnocení: nečitelná odpověď ({e}): {text[:200]}")
+        return None
+    out = [None] * len(items)
+    for o in arr:
+        try:
+            n = int(o.get("i"))
+            if 0 <= n < len(items):
+                d = str(o.get("dir", "neutral")).lower()
+                out[n] = {
+                    "impact": max(0, min(10, int(o.get("impact", 0)))),
+                    "dir": "bull" if d.startswith("bull") else ("bear" if d.startswith("bear") else "neutral"),
+                    "asset": str(o.get("asset", ""))[:30],
+                    "cz": str(o.get("cz", "")).strip()[:400],
+                }
+        except (TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def ai_badge(ai):
+    """🟢 Bullish · USD · 8/10"""
+    if not ai:
+        return ""
+    icon, word = {"bull": ("🟢", "Bullish"), "bear": ("🔴", "Bearish")}.get(ai["dir"], ("⚪", "Neutrální"))
+    asset = f" · {html.escape(ai['asset'])}" if ai.get("asset") else ""
+    return f"{icon} {word}{asset} · <b>{ai['impact']}/10</b>"
+
+
 def week_headlines(monday, friday):
     """Titulky top agentur za daný týden z Google News (after/before)."""
     items = []
@@ -1589,13 +1669,32 @@ def select_alerts(st, items, active_events):
     scored_all.sort(key=lambda x: -x[0])
     midnight = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     sent_today = sum(1 for s_ in st["sent"] if s_["t"] >= midnight)
+    cap = getattr(C, "DAILY_SOFT_CAP", None)
+    # AI filtr: kandidáty podle pravidel ohodnotí Claude, projdou jen ty nejdůležitější
+    use_ai = False
+    cands = [x for x in scored_all if x[0] >= C.SCORE_THRESHOLD and x[0] < 99][:15]
+    if getattr(C, "ALERT_AI", False) and cands:
+        rated = ai_rate([it for _s, it, _r in cands])
+        if rated is not None:
+            use_ai = True
+            for (_s, it, _r), ai in zip(cands, rated):
+                it["ai"] = ai
+                log(f"AI   [{ai['impact'] if ai else '?'}/10] {it['title']}")
+        else:
+            log("AI hodnocení nedostupné – používám přísnější práh pravidel")
     for score, it, reasons in scored_all:
-        cap = getattr(C, "DAILY_SOFT_CAP", None)
-        limit = C.SCORE_THRESHOLD
-        if cap and sent_today + len(picked) >= cap:
-            limit = max(limit, getattr(C, "SCORE_THRESHOLD_AFTER_CAP", limit))
-        if score < limit:
-            continue
+        over_cap = bool(cap and sent_today + len(picked) >= cap)
+        if score < 99 and use_ai:
+            need = getattr(C, "ALERT_AI_MIN_AFTER_CAP" if over_cap else "ALERT_AI_MIN", 7)
+            if score < C.SCORE_THRESHOLD or not it.get("ai") or it["ai"]["impact"] < need:
+                continue
+        elif score < 99:
+            limit = getattr(C, "ALERT_FALLBACK_THRESHOLD", C.SCORE_THRESHOLD) if getattr(C, "ALERT_AI", False) \
+                else C.SCORE_THRESHOLD
+            if over_cap:
+                limit = max(limit, getattr(C, "SCORE_THRESHOLD_AFTER_CAP", limit))
+            if score < limit:
+                continue
         tok = tokens(it["title"])
         if it.get("link") in seen_links:
             continue
@@ -1683,6 +1782,142 @@ def day_digest_text(local_now):
             if it.get("link"):
                 pub = f'<a href="{html.escape(it["link"], quote=True)}">{pub or "odkaz"}</a>'
             lines.append(f"• <i>{fmt_time(it['published'])}</i> {html.escape(shown)} — {pub}")
+    return "\n".join(lines)
+
+
+def _bull_bear_lines(entries, max_side):
+    """Řádky souhrnu: 🟢 Bullish / 🔴 Bearish, seřazené podle síly (impact)."""
+    lines = []
+    for side, icon, word in (("bull", "🟢", "Bullish"), ("bear", "🔴", "Bearish")):
+        rows = sorted((e for e in entries if e["dir"] == side), key=lambda e: (-e["impact"], e["t"]))[:max_side]
+        if not rows:
+            continue
+        lines += ["", f"{icon} <b>{word}</b>"]
+        for e in rows:
+            src = html.escape(e.get("pub") or "")
+            if e.get("link"):
+                src = f'<a href="{html.escape(e["link"], quote=True)}">{src or "odkaz"}</a>'
+            asset = f"{html.escape(e['asset'])} · " if e.get("asset") else ""
+            lines.append(f"• <b>{e['impact']}/10</b> · {asset}{html.escape(e['cz'])} — {src}")
+    return lines
+
+
+def day_digest_ai(st, local_now):
+    """Souhrn dne s AI: 🟢 bullish / 🔴 bearish zprávy s hodnocením 0–10. None = AI nedostupná."""
+    start = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    items = gnews_window(start, local_now)
+    # + zprávy, které dnes bot poslal (i ze squawků FinancialJuice, které Google nemá)
+    for w in st.get("week_log", []):
+        if w["t"] >= start.timestamp():
+            items.append({"title": w["title"], "publisher": w.get("pub", ""), "link": w.get("link", ""),
+                          "published": w["t"]})
+    min_score = getattr(C, "DAY_DIGEST_MIN_SCORE", 5)
+    cands, toks = [], []
+    for it in sorted(items, key=lambda x: -score_item(x, [], relevance=False)[0]):
+        if score_item(it, [], relevance=False)[0] < min_score:
+            break
+        tk = tokens(it["title"])
+        if any(similarity(tk, t) >= C.DUPLICATE_SIMILARITY for t in toks):
+            continue
+        toks.append(tk)
+        cands.append(it)
+        if len(cands) >= getattr(C, "DAY_DIGEST_CANDIDATES", 45):
+            break
+    if not cands:
+        return None
+    rated = ai_rate(cands, model=getattr(C, "DIGEST_AI_MODEL", None))
+    if rated is None:
+        return None
+    entries = []
+    for it, ai in zip(cands, rated):
+        if ai and ai["dir"] != "neutral" and ai["impact"] >= getattr(C, "DAY_DIGEST_AI_MIN", 5) and ai["cz"]:
+            entries.append(dict(ai, t=it.get("published") or 0, pub=it.get("publisher") or "",
+                                link=it.get("link", ""), title=it["title"]))
+    # do týdenního souhrnu
+    log_ = st.setdefault("digest_log", [])
+    log_ += [e for e in entries if e["title"] not in {x["title"] for x in log_}]
+    st["digest_log"] = [e for e in log_ if time.time() - e["t"] < 9 * 86400][-400:]
+    if not entries:
+        return f"🗞 <b>Souhrn dne – {CZ_DAYS[local_now.weekday()]} {local_now.day}. {local_now.month}.</b>\nDnes žádné výrazné zprávy."
+    head = (f"🗞 <b>Souhrn dne – {CZ_DAYS[local_now.weekday()]} {local_now.day}. {local_now.month}.</b> "
+            "<i>(síla dopadu 0–10)</i>")
+    return "\n".join([head] + _bull_bear_lines(entries, getattr(C, "DAY_DIGEST_MAX_PER_SIDE", 7)))
+
+
+def day_digest(st, local_now):
+    if getattr(C, "DAY_DIGEST_AI", False):
+        try:
+            msg = day_digest_ai(st, local_now)
+            if msg:
+                return msg
+            log("Souhrn dne: AI nedostupná – posílám souhrn po kategoriích")
+        except Exception as e:  # noqa: BLE001
+            log(f"Souhrn dne s AI selhal ({e}) – posílám souhrn po kategoriích")
+    return day_digest_text(local_now)
+
+
+def week_digest_text(st, local_now):
+    """Týdenní souhrn novinek z denních souhrnů (po–pá aktuálního týdne)."""
+    monday = (local_now - timedelta(days=local_now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    entries = [e for e in st.get("digest_log", []) if e["t"] >= monday.timestamp()]
+    if not entries:
+        return None
+    friday = monday + timedelta(days=4)
+    head = (f"🗞 <b>Novinky týdne {monday.day}. {monday.month}.–{friday.day}. {friday.month}.</b> "
+            "<i>(nejsilnější zprávy z denních souhrnů, síla 0–10)</i>")
+    return "\n".join([head] + _bull_bear_lines(entries, getattr(C, "WEEK_DIGEST_MAX_PER_SIDE", 8)))
+
+
+def etf_weekly_text(st, local_now):
+    """💸 Součet toků do ETF za poslední celý obchodní týden (po–pá)."""
+    hist = etf_histories(st)
+    funds_cfg = getattr(C, "ETF_FLOWS", [])
+    ssga = [t for _g, fs in funds_cfg for t, src, _l in fs if src == "ssga" and hist.get(t)]
+    cal = sorted({d for t in ssga for d in hist[t] if d < local_now.date()})
+    if not cal:
+        return None
+    last = cal[-1]
+    monday = last - timedelta(days=last.weekday())
+    week_days = [d for d in cal if monday <= d <= last]
+    lines = [f"💸 <b>Toky investorů do ETF – týden {monday.day}. {monday.month}.–{last.day}. {last.month}.</b> "
+             "<i>(skutečně vložené / vybrané peníze)</i>"]
+    totals = []
+    for group, funds in funds_cfg:
+        group_lines, total, counted = [], 0.0, 0
+        for ticker, _src, label in funds:
+            h = hist.get(ticker) or {}
+            ds = sorted(h)
+            flow, n = 0.0, 0
+            for d in ds:
+                if not (monday <= d <= last):
+                    continue
+                prev = [x for x in ds if x < d]
+                if not prev:
+                    continue
+                flow += (h[d][0] - h[prev[-1]][0]) * h[d][1]
+                n += 1
+            name = f"{html.escape(label)} – {ticker}"
+            if not n:
+                group_lines.append(f"▫️ {name}: <i>sbírám data</i>")
+                continue
+            if abs(flow) < 5e5:
+                flow = 0.0
+            arrow = "🟢" if flow > 0 else ("🔴" if flow < 0 else "⚪")
+            part = "" if n >= len(week_days) else f" <i>({n} z {len(week_days)} dní)</i>"
+            group_lines.append(f"{arrow} {name}: <b>{fmt_usd_big(flow) if flow else '0 $'}</b>{part}")
+            total += flow
+            counted += 1
+        lines += ["", f"<b>{group}</b>"] + group_lines
+        if counted:
+            label_g = group.split(" ", 1)[-1].split(" (")[0]
+            lines.append(f"<b>Celkem {label_g.lower()}: {fmt_usd_big(total) if total else '0 $'}</b>")
+            totals.append(total)
+    if not totals:
+        return None
+    s_ = sum(totals)
+    lines += ["", f"Σ <b>Dohromady za týden: {fmt_usd_big(s_) if s_ else '0 $'}</b>",
+              "<i>🟢 = investoři do fondů peníze vložili, 🔴 = vybrali. Tok = změna počtu akcií fondu × NAV, "
+              "sečteno po dnech. Jen velké ETF se zveřejněnými daty (SPDR, iShares).</i>"]
     return "\n".join(lines)
 
 
@@ -1808,9 +2043,9 @@ def run(args):
         if args.glossary:
             tg.send(glossary_text(local_now, events))
         if args.digest:
-            tg.send(day_digest_text(local_now) or "🗞 Souhrn zpráv: dnes nic k odeslání.")
+            tg.send(day_digest(st, local_now) or "🗞 Souhrn zpráv: dnes nic k odeslání.")
         if args.flows:
-            msg, _ = etf_flows_text(st, local_now, final=True, manual=True)
+            msg = etf_weekly_text(st, local_now)
             tg.send(msg or "💸 Data o tocích do ETF zatím nejsou k dispozici.")
         if args.evening:
             msg = evening_summary(daily_only(events), local_now, with_markets=True)
@@ -1858,8 +2093,9 @@ def run(args):
         for score, it in picked:
             st["sent"].append({"t": t, "tok": sorted(tokens(it["title"])), "title": it["title"]})
             st["week_log"].append({
-                "t": t, "title": it["title"], "cz": translate(it["title"]), "pub": it["publisher"],
+                "t": t, "title": it["title"], "cz": display_title(it)[0], "pub": it["publisher"],
                 "score": score, "tags": asset_tags(it["title"]), "link": it.get("link", ""),
+                "ai": it.get("ai"),
             })
 
     for msg in health_alerts:
@@ -1868,6 +2104,24 @@ def run(args):
     due, wkey = weekly_due(st, local_now)
     if due and tg.send(weekly_report(st, events, local_now), silent=silent):
         st["weekly_key"] = wkey
+        if getattr(C, "WEEK_DIGEST", False):
+            try:
+                msg = week_digest_text(st, local_now)
+                if msg:
+                    tg.send(msg, silent=silent)
+            except Exception as e:  # noqa: BLE001
+                log(f"Novinky týdne selhaly: {e}")
+    # Týdenní toky do ETF (sobota, po zveřejnění pátečních dat)
+    if (getattr(C, "ETF_FLOWS_WEEKLY", False) and local_now.weekday() == C.WEEKLY_REPORT_WEEKDAY
+            and local_now.hour >= C.WEEKLY_REPORT_HOUR and st.get("flows_week") != wkey):
+        try:
+            msg = etf_weekly_text(st, local_now)
+            if msg is None or tg.send(msg, silent=silent):
+                st["flows_week"] = wkey
+        except Exception as e:  # noqa: BLE001
+            log(f"Týdenní toky ETF selhaly: {e}")
+            if local_now.hour >= 14:
+                st["flows_week"] = wkey
 
     save_state(st, args.state)
     log(f"Hotovo: {len(items)} položek, posláno {len(picked)}.")
