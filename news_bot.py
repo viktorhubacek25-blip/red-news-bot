@@ -2023,9 +2023,14 @@ def _bias_side(v):
     return {"dir": "bull" if str(v.get("dir", "")).lower().startswith("bull") else "bear", "score": score}
 
 
+def bias_strength(score):
+    """Slovní síla biasu: 0–3 slabý, 4–6 střední, 7–8 silný, 9–10 výjimečný."""
+    return "slabý" if score <= 3 else "střední" if score <= 6 else "silný" if score <= 8 else "výjimečný"
+
+
 def _bias_line(label, side):
     icon, word = ("🟢", "Bullish") if side["dir"] == "bull" else ("🔴", "Bearish")
-    return f"{icon} <b>{label}: {word} {side['score']}/10</b>"
+    return f"{icon} <b>{label}: {word} {side['score']}/10</b> <i>({bias_strength(side['score'])})</i>"
 
 
 def morning_bias(st, items, all_events, local_now, record=True):
@@ -2064,7 +2069,8 @@ def morning_bias(st, items, all_events, local_now, record=True):
             lines += ["", "<b>Proč:</b>"] + [f"• {r}" for r in reasons]
         if res.get("risk"):
             lines += ["", f"⚠️ <b>Riziko:</b> {html.escape(str(res['risk']))}"]
-        note = "<i>Bias = odhad AI směru od teď do zavírací 22:00, síla 0–10. Večer porovnám se skutečností.</i>"
+        note = ("<i>Směr = emoji, číslo = síla signálu (0–3 slabý ≈ skoro neutrál, 4–6 střední, 7–8 silný). "
+                "Platí od teď do zavírací 22:00, večer porovnám se skutečností.</i>")
     else:
         # bez AI: jen podle futures (slabší signál, síla max. 5)
         def mech(sym_list):
@@ -2125,7 +2131,7 @@ def bias_eval_lines(st, local_now):
             side = entry[key]
             icon, word = ("🟢", "Bullish") if side["dir"] == "bull" else ("🔴", "Bearish")
             ok = "✅" if _bias_hit(side, res[key]) else "❌"
-            lines.append(f"{icon} {label} {word} {side['score']}/10 → {_pct(res[key])} {ok}")
+            lines.append(f"{icon} {label} {word} {side['score']}/10 ({bias_strength(side['score'])}) → {_pct(res[key])} {ok}")
     return lines
 
 
