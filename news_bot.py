@@ -53,6 +53,8 @@ FLAGS_I = re.IGNORECASE
 MUST_RE = [re.compile(p, FLAGS_I) for p in C.MUST_SEND]
 GROUPS_RE = [(w, [re.compile(p, FLAGS_I) for p in pats]) for w, pats in C.KEYWORD_GROUPS]
 NEG_RE = [re.compile(p, FLAGS_I) for p in C.NEGATIVE_PATTERNS]
+FALLBACK_SKIP_RE = re.compile(C.FALLBACK_SKIP, FLAGS_I) if getattr(C, "FALLBACK_SKIP", None) else None
+FALLBACK_KEEP_RE = re.compile(C.FALLBACK_KEEP, FLAGS_I) if getattr(C, "FALLBACK_KEEP", None) else None
 NEG_EXEMPT_RE = re.compile(C.NEGATIVE_EXEMPT, FLAGS_I) if getattr(C, "NEGATIVE_EXEMPT", None) else None
 DATA_RE = re.compile(C.DATA_RELEASE_PATTERN, FLAGS_I)
 TAGS_RE = [(label, re.compile(p, FLAGS_I)) for label, p in C.ASSET_TAGS]
@@ -515,7 +517,7 @@ def format_alert(item, score):
         shown = "Trump (Truth Social): " + shown
     tags = asset_tags(item["title"])
     meta = " · ".join(x for x in [html.escape(item["publisher"]), fmt_time(item.get("published"))] if x)
-    lines = [f"{'🚨' if item.get('ai') else '🔴'} <b>{html.escape(shown)}</b>"]
+    lines = [f"{ai_icon(item['ai']) if item.get('ai') else '🔴'} <b>{html.escape(shown)}</b>"]
     if original:
         lines.append(f"<i>{html.escape(original)}</i>")
     if item.get("ai"):
@@ -1349,23 +1351,34 @@ def call_claude(prompt, max_tokens=1800, model=None, effort=None, timeout=90):
     return None
 
 
-AI_RATE_PROMPT = """You rate financial news headlines for a trader who trades the US dollar (DXY, EUR/USD), \
-US stock indices (S&P 500, Nasdaq, Dow), commodities (gold, silver, oil, copper, natural gas) and big US \
-tech/AI stocks (e.g. Nvidia).
+AI_RATE_PROMPT = """You rate financial news headlines for a trader. His markets: the US dollar (DXY, EUR/USD), \
+the US indices US100/US500 (Nasdaq 100 and S&P 500, treated as one) and US30 (Dow Jones), and big US \
+tech/AI/chip stocks (Nvidia, AMD, Broadcom, Micron, TSMC, Apple, Microsoft, Alphabet, Amazon, Meta, Tesla). \
+Oil and other commodities interest him only marginally.
 
 For each headline return an object with:
 - "i": the headline number
-- "impact": integer 0-10, how much the news can move those markets.
-  9-10 = rare market-wide shock (surprise Fed decision, war escalation hitting oil supply, systemic financial \
-event, confirmed break of widely used encryption).
-  7-8 = clearly market-moving (big surprise in key US data, major regulatory/legal action against a megacap, \
-OPEC+ decision, new major tariffs, central bank chief signalling a policy change).
+- "group": which market the news moves most, one of:
+  "usd" (Fed, US economic data, Treasury yields, the dollar),
+  "indices" (the broad US stock market, US100/US500, US30),
+  "tech" (a specific tech/AI/chip company or the AI/chip sector, incl. cyber/encryption news hitting tech),
+  "oil" (crude oil, OPEC, tankers, Hormuz - unless the main effect is clearly on the dollar or US stocks),
+  "commodities" (gold, silver, copper, natural gas, grains), "other".
+- "asset": the single most affected asset: "USD", "US100/US500", "US30", the company name for a stock \
+(e.g. "Nvidia"), otherwise in Czech ("ropa", "zlato", ...).
+- "impact": integer 0-10, how much the news can move that asset.
+  9-10 = rare market-wide shock (surprise Fed decision, systemic financial event, confirmed break of widely \
+used encryption, war escalation hitting US markets).
+  7-8 = clearly market-moving (big surprise in key US data, Fed chair signalling a policy change, major \
+regulatory/legal/government action against a megacap, new major tariffs, megacap earnings surprise, \
+a megacap stock moving 5%+ on news).
+  Credible reports or rumours that the US government will take a stake in, ban, sanction or investigate a \
+megacap company count as 7+ even if unconfirmed.
   5-6 = relevant but moderate.
   0-4 = routine news, commentary, analysis, previews, newsletters/roundups ("Morning Call", "More"), \
 opinion, human-interest stories, repeats, rumours without substance.
-- "dir": "bull", "bear" or "neutral" - the direction for the asset in "asset".
-- "asset": the single most affected asset, short, in Czech (e.g. "USD", "S&P 500", "Nasdaq", "zlato", \
-"ropa", "Nvidia", "bitcoin").
+- "dir": "bull" or "bear" - the more likely direction for "asset". Never neutral: always choose one.
+- "spec": true if the headline is a rumour, unconfirmed report, question or speculation, otherwise false.
 - "cz": the headline translated into natural, concise Czech (keep names and tickers).
 
 Return ONLY a JSON array, no other text.
@@ -1373,17 +1386,30 @@ Return ONLY a JSON array, no other text.
 Headlines:
 """
 
+AI_GROUPS = {"usd", "indices", "tech", "oil", "commodities", "other"}
 
-def ai_rate(items, model=None):
-    """Claude ohodnotí titulky: [{impact, dir, asset, cz}] ve stejném pořadí (None = AI nedostupná)."""
+
+def ai_rate(items, model=None, chunk=25):
+    """Claude ohodnotí titulky: [{impact, dir, asset, group, spec, cz}] ve stejném pořadí.
+    None = AI nedostupná. Velké seznamy posílá po dávkách."""
     if not items:
         return []
+    out = []
+    for k in range(0, len(items), chunk):
+        part = _ai_rate_chunk(items[k:k + chunk], model)
+        if part is None:
+            return None
+        out += part
+    return out
+
+
+def _ai_rate_chunk(items, model=None):
     lines = []
     for n, it in enumerate(items):
         when = fmt_time(it.get("published")) if it.get("published") else ""
         src = it.get("publisher") or it.get("source") or ""
         lines.append(f"{n}. [{src}{', ' + when if when else ''}] {it['title'][:300]}")
-    text = call_claude(AI_RATE_PROMPT + "\n".join(lines), max_tokens=min(8000, 220 * len(items) + 200),
+    text = call_claude(AI_RATE_PROMPT + "\n".join(lines), max_tokens=min(12000, 260 * len(items) + 200),
                        model=model or getattr(C, "ALERT_AI_MODEL", "claude-haiku-5-5"))
     if not text:
         return None
@@ -1397,11 +1423,15 @@ def ai_rate(items, model=None):
         try:
             n = int(o.get("i"))
             if 0 <= n < len(items):
-                d = str(o.get("dir", "neutral")).lower()
+                d = str(o.get("dir", "")).lower()
+                g = str(o.get("group", "other")).lower()
                 out[n] = {
                     "impact": max(0, min(10, int(o.get("impact", 0)))),
-                    "dir": "bull" if d.startswith("bull") else ("bear" if d.startswith("bear") else "neutral"),
+                    # vždy bullish / bearish (neutrální odpověď se bere jako bearish = opatrnější)
+                    "dir": "bull" if d.startswith("bull") else "bear",
                     "asset": str(o.get("asset", ""))[:30],
+                    "group": g if g in AI_GROUPS else "other",
+                    "spec": bool(o.get("spec", False)),
                     "cz": str(o.get("cz", "")).strip()[:400],
                 }
         except (TypeError, ValueError, AttributeError):
@@ -1409,13 +1439,30 @@ def ai_rate(items, model=None):
     return out
 
 
+def ai_icon(ai):
+    return "🟢" if ai and ai.get("dir") == "bull" else "🔴"
+
+
 def ai_badge(ai):
-    """🟢 Bullish · USD · 8/10"""
+    """Bullish · Nvidia · 8/10 · ❓ spekulace"""
     if not ai:
         return ""
-    icon, word = {"bull": ("🟢", "Bullish"), "bear": ("🔴", "Bearish")}.get(ai["dir"], ("⚪", "Neutrální"))
+    word = "Bullish" if ai.get("dir") == "bull" else "Bearish"
     asset = f" · {html.escape(ai['asset'])}" if ai.get("asset") else ""
-    return f"{icon} {word}{asset} · <b>{ai['impact']}/10</b>"
+    spec = " · ❓ <i>spekulace</i>" if ai.get("spec") else ""
+    return f"<b>{word}</b>{asset} · <b>{ai['impact']}/10</b>{spec}"
+
+
+def log_oil(st, it, ai):
+    """Zprávu o ropě si zapamatuje pro sobotní výběr (WEEKLY_OIL_MAX nejdůležitějších)."""
+    if not ai or ai.get("group") != "oil" or ai["impact"] < getattr(C, "WEEKLY_OIL_MIN", 5):
+        return
+    lst = st.setdefault("oil_log", [])
+    if any(e["title"] == it["title"] for e in lst):
+        return
+    lst.append(dict(ai, t=it.get("published") or time.time(), title=it["title"],
+                    pub=it.get("publisher") or "", link=it.get("link", "")))
+    st["oil_log"] = [e for e in lst if time.time() - e["t"] < 9 * 86400][-300:]
 
 
 def week_headlines(monday, friday):
@@ -1679,7 +1726,8 @@ def select_alerts(st, items, active_events):
             use_ai = True
             for (_s, it, _r), ai in zip(cands, rated):
                 it["ai"] = ai
-                log(f"AI   [{ai['impact'] if ai else '?'}/10] {it['title']}")
+                log_oil(st, it, ai)
+                log(f"AI   [{ai['impact'] if ai else '?'}/10 {ai['group'] if ai else ''}] {it['title']}")
         else:
             log("AI hodnocení nedostupné – používám přísnější práh pravidel")
     for score, it, reasons in scored_all:
@@ -1688,7 +1736,13 @@ def select_alerts(st, items, active_events):
             need = getattr(C, "ALERT_AI_MIN_AFTER_CAP" if over_cap else "ALERT_AI_MIN", 7)
             if score < C.SCORE_THRESHOLD or not it.get("ai") or it["ai"]["impact"] < need:
                 continue
+            if it["ai"]["group"] not in getattr(C, "DAILY_GROUPS", AI_GROUPS):
+                log(f"MIMO [{it['ai']['group']}] {it['title']}")
+                continue
         elif score < 99:
+            if FALLBACK_SKIP_RE and FALLBACK_SKIP_RE.search(it["title"]) and not (
+                    FALLBACK_KEEP_RE and FALLBACK_KEEP_RE.search(it["title"])):
+                continue
             limit = getattr(C, "ALERT_FALLBACK_THRESHOLD", C.SCORE_THRESHOLD) if getattr(C, "ALERT_AI", False) \
                 else C.SCORE_THRESHOLD
             if over_cap:
@@ -1723,8 +1777,13 @@ def gnews_window(start, end):
             continue
         # Google vrací max. 100 výsledků za dotaz (z celého týdne) → každý výraz z „(A OR B …)“ zvlášť
         terms = [x.strip() for x in src["query"].strip("()").split(" OR ") if x.strip()]
-        for term in [src["query"]] + (terms if len(terms) > 1 else []):
-            url = C.gnews_range(term, start.date().isoformat(), (end.date() + timedelta(days=1)).isoformat())
+        # dotazy: (výraz, od, do) – u delších oken celý dotaz zvlášť po dnech, ať je pokrytí lepší
+        days = [start.date() + timedelta(days=k) for k in range((end.date() - start.date()).days + 1)]
+        queries = [(src["query"], d, d + timedelta(days=1)) for d in days] if len(days) > 1 else \
+            [(src["query"], start.date(), end.date() + timedelta(days=1))]
+        queries += [(t_, start.date(), end.date() + timedelta(days=1)) for t_ in (terms if len(terms) > 1 else [])]
+        for term, d0, d1 in queries:
+            url = C.gnews_range(term, d0.isoformat(), d1.isoformat(), all_sites=src.get("all_sites", False))
             try:
                 time.sleep(1.2)
                 items += parse_feed(fetch(url), src)
@@ -1798,7 +1857,8 @@ def _bull_bear_lines(entries, max_side):
             if e.get("link"):
                 src = f'<a href="{html.escape(e["link"], quote=True)}">{src or "odkaz"}</a>'
             asset = f"{html.escape(e['asset'])} · " if e.get("asset") else ""
-            lines.append(f"• <b>{e['impact']}/10</b> · {asset}{html.escape(e['cz'])} — {src}")
+            spec = "❓ " if e.get("spec") else ""
+            lines.append(f"• <b>{e['impact']}/10</b> · {asset}{spec}{html.escape(e['cz'])} — {src}")
     return lines
 
 
@@ -1830,7 +1890,9 @@ def day_digest_ai(st, local_now):
         return None
     entries = []
     for it, ai in zip(cands, rated):
-        if ai and ai["dir"] != "neutral" and ai["impact"] >= getattr(C, "DAY_DIGEST_AI_MIN", 5) and ai["cz"]:
+        log_oil(st, it, ai)
+        if (ai and ai["group"] in getattr(C, "DAILY_GROUPS", AI_GROUPS)
+                and ai["impact"] >= getattr(C, "DAY_DIGEST_AI_MIN", 5) and ai["cz"]):
             entries.append(dict(ai, t=it.get("published") or 0, pub=it.get("publisher") or "",
                                 link=it.get("link", ""), title=it["title"]))
     # do týdenního souhrnu
@@ -1856,16 +1918,44 @@ def day_digest(st, local_now):
     return day_digest_text(local_now)
 
 
+def oil_week_lines(entries):
+    """🛢 Ropa – max. WEEKLY_OIL_MAX nejdůležitějších zpráv týdne (bez duplicit)."""
+    best, toks = [], []
+    for e in sorted(entries, key=lambda e: (-e["impact"], e["t"])):
+        tk = tokens(e["title"])
+        if any(similarity(tk, t) >= C.DUPLICATE_SIMILARITY for t in toks):
+            continue
+        toks.append(tk)
+        best.append(e)
+        if len(best) >= getattr(C, "WEEKLY_OIL_MAX", 3):
+            break
+    if not best:
+        return []
+    lines = ["", "🛢 <b>Ropa – nejdůležitější zprávy týdne</b>"]
+    for e in sorted(best, key=lambda e: e["t"]):
+        src = html.escape(e.get("pub") or "")
+        if e.get("link"):
+            src = f'<a href="{html.escape(e["link"], quote=True)}">{src or "odkaz"}</a>'
+        day = datetime.fromtimestamp(e["t"], TZ)
+        spec = "❓ " if e.get("spec") else ""
+        lines.append(f"{ai_icon(e)} <b>{e['impact']}/10</b> · <i>{CZ_DAYS[day.weekday()][:2]} {day.day}. {day.month}.</i> "
+                     f"{spec}{html.escape(e['cz'])} — {src}")
+    return lines
+
+
 def week_digest_text(st, local_now):
-    """Týdenní souhrn novinek z denních souhrnů (po–pá aktuálního týdne)."""
+    """Týdenní souhrn novinek z denních souhrnů (po–pá aktuálního týdne) + ropa (max. 3 zprávy)."""
     monday = (local_now - timedelta(days=local_now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    entries = [e for e in st.get("digest_log", []) if e["t"] >= monday.timestamp()]
-    if not entries:
+    groups = getattr(C, "DAILY_GROUPS", AI_GROUPS)
+    entries = [e for e in st.get("digest_log", []) if e["t"] >= monday.timestamp() and e.get("group", "usd") in groups]
+    oil = [e for e in st.get("oil_log", []) if e["t"] >= monday.timestamp()]
+    if not entries and not oil:
         return None
     friday = monday + timedelta(days=4)
     head = (f"🗞 <b>Novinky týdne {monday.day}. {monday.month}.–{friday.day}. {friday.month}.</b> "
             "<i>(nejsilnější zprávy z denních souhrnů, síla 0–10)</i>")
-    return "\n".join([head] + _bull_bear_lines(entries, getattr(C, "WEEK_DIGEST_MAX_PER_SIDE", 8)))
+    return "\n".join([head] + _bull_bear_lines(entries, getattr(C, "WEEK_DIGEST_MAX_PER_SIDE", 8))
+                     + oil_week_lines(oil))
 
 
 def etf_weekly_text(st, local_now):
@@ -1977,41 +2067,55 @@ def glossary_text(local_now, cached_events=None):
 
 
 def replay(tg, start, end):
-    """Pošle zprávy, které vyšly v okně start–end (místní čas) a prošly by aktuálním skórováním.
-    Bere je z Google News (FinancialJuice apod. drží jen posledních pár hodin)."""
+    """Zpětně pošle zprávy z okna start–end (místní čas) podle AKTUÁLNÍCH pravidel:
+    pravidla → AI hodnocení → jen DAILY_GROUPS s hodnocením ≥ ALERT_AI_MIN, cooldown firem, denní limit.
+    Na konec přidá ropu (max. WEEKLY_OIL_MAX nejdůležitějších). Bere z Google News."""
     items = gnews_window(start, end)
-    picked, toks, links, below = [], [], set(), []
+    cands, toks = [], []
     for it in sorted(items, key=lambda x: x.get("published") or 0):
-        score, reasons = score_item(it, [])
+        score, _r = score_item(it, [])
         if score < C.SCORE_THRESHOLD:
-            if score >= 5:
-                below.append((score, it))
             continue
         tk = tokens(it["title"])
         if any(similarity(tk, t) >= C.DUPLICATE_SIMILARITY for t in toks):
             continue
         toks.append(tk)
-        links.add(it.get("link"))
-        picked.append((score, it))
-        log(f"REPLAY [{score}] {it['title']}  {reasons}")
-    when = f"{start.day}. {start.month}. {start:%H:%M}–{end:%H:%M}"
-    head = (f"🔁 <b>Zpětná ukázka: zprávy z {when}</b> <i>(podle aktuálních pravidel, "
-            f"jen Google News – {len(picked)} zpráv nad prahem)</i>")
-    if not picked and below:
-        # nic by neprošlo → pro představu nejlepší zprávy pod prahem
-        best, toks = [], []
-        for score, it in sorted(below, key=lambda x: -x[0]):
-            tk = tokens(it["title"])
-            if any(similarity(tk, t) >= C.DUPLICATE_SIMILARITY for t in toks):
+        cands.append((score, it))
+    when = f"{start.day}. {start.month}. {start:%H:%M} – {end.day}. {end.month}. {end:%H:%M}"
+    rated = ai_rate([it for _s, it in cands]) if cands else []
+    if rated is None:
+        tg.send(f"🔁 Zpětná ukázka {when}: AI hodnocení je nedostupné, nic neposílám.")
+        return
+    picked, oil, last_topic, per_day = [], [], {}, {}
+    groups = getattr(C, "DAILY_GROUPS", AI_GROUPS)
+    for (score, it), ai in zip(cands, rated):
+        if not ai:
+            continue
+        it["ai"] = ai
+        if ai["group"] == "oil" and ai["impact"] >= getattr(C, "WEEKLY_OIL_MIN", 5):
+            oil.append(dict(ai, t=it["published"], title=it["title"], pub=it.get("publisher") or "",
+                            link=it.get("link", "")))
+        day = datetime.fromtimestamp(it["published"], TZ).date()
+        over_cap = per_day.get(day, 0) >= getattr(C, "DAILY_SOFT_CAP", 99)
+        need = getattr(C, "ALERT_AI_MIN_AFTER_CAP" if over_cap else "ALERT_AI_MIN", 7)
+        if ai["group"] not in groups or ai["impact"] < need:
+            continue
+        topic = next((tc for tc in TOPICS_RE if tc[1].search(it["title"])), None)
+        if topic:
+            if it["published"] - last_topic.get(topic[0], -1e12) < topic[2] * 3600:
                 continue
-            toks.append(tk)
-            best.append((score, it))
-        picked = sorted(best[:5], key=lambda x: x[1]["published"])
-        head += (f"\n<i>Nic nepřekročilo práh {C.SCORE_THRESHOLD} – níže {len(picked)} nejlépe hodnocených, "
-                 "které by normálně NEPŘIŠLY.</i>")
-    tg.send(head)
+            last_topic[topic[0]] = it["published"]
+        per_day[day] = per_day.get(day, 0) + 1
+        picked.append((score, it))
+        log(f"REPLAY [{ai['impact']}/10 {ai['group']}] {it['title']}")
+    tg.send(f"🔁 <b>Zpětně: zprávy {when}</b>\n<i>Podle nových pravidel: jen USD, US100/US500, US30 a tech akcie, "
+            f"hodnocení ≥ {getattr(C, 'ALERT_AI_MIN', 7)}/10 – {len(picked)} zpráv. Zdroj: Google News "
+            "(rychlé squawky FinancialJuice zpětně dostupné nejsou).</i>")
     for score, it in picked:
         tg.send(format_alert(it, score), silent=True)
+    lines = oil_week_lines(oil)
+    if lines:
+        tg.send("\n".join(lines).strip(), silent=True)
 
 
 def run(args):

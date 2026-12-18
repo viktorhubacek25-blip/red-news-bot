@@ -29,6 +29,17 @@ ALERT_AI_MIN = 7               # min. hodnocení 0–10 pro odeslání
 ALERT_AI_MIN_AFTER_CAP = 8     # po DAILY_SOFT_CAP zprávách za den
 ALERT_FALLBACK_THRESHOLD = 14  # když AI nefunguje: přísnější práh pravidel
 
+# Které trhy chodí průběžně a v souhrnu dne (skupinu určí AI u každé zprávy):
+#   "usd" = dolar, Fed, US data, výnosy · "indices" = US100/US500 (jako jedno) a US30
+#   "tech" = velké tech/AI/čipové akcie (Nvidia, AMD…) · "oil" = ropa · "commodities" = zlato, plyn… · "other"
+DAILY_GROUPS = ["usd", "indices", "tech"]
+# Ropa jen jednou týdně (v sobotu se souhrnem týdne): max. N nejdůležitějších zpráv
+WEEKLY_OIL_MAX = 3
+WEEKLY_OIL_MIN = 5             # min. hodnocení 0–10, aby se zpráva o ropě vůbec započítala
+# Když AI nefunguje: zprávy o komoditách se nepošlou, pokud se zároveň netýkají USD / indexů / tech
+FALLBACK_SKIP = r"\boil\b|\bcrude\b|\bBrent\b|\bWTI\b|\bOPEC\b|\btankers?\b|\bHormuz\b|\bgold\b|\bsilver\b|\bcopper\b|\bnatural gas\b|\brefiner\w*"
+FALLBACK_KEEP = r"\bdollar\b|\bUSD\b|\bFed\b|\bFed's\b|\bFOMC\b|\bPowell\b|\bTreasur(y|ies)\b|\byields?\b|\bS&P\b|\bNasdaq\b|\bDow\b|\bWall Street\b|\bstocks\b"
+
 # Neposílat články/squawky s výsledky dat (výsledek přijde jednou jako 📊 zpráva z kalendáře)
 SKIP_DATA_RELEASES = True
 
@@ -68,11 +79,20 @@ def _gnews(query):
     return f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
 
 
-def gnews_range(query, after, before):
+def gnews_range(query, after, before, all_sites=False):
     """Google News za konkrétní období (after/before = 'YYYY-MM-DD')."""
-    q = quote_plus(f"{query} {_TOP_SITES} after:{after} before:{before}")
+    sites = "" if all_sites else f" {_TOP_SITES}"
+    q = quote_plus(f"{query}{sites} after:{after} before:{before}")
     return f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
 
+
+def _gnews_all(query):
+    """Google News ze všech webů (Benzinga, Barron's, MarketWatch…) – víc šumu, filtruje AI."""
+    q = quote_plus(f"{query} when:2h")
+    return f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
+
+
+_TECH_ALL_Q = '(Nvidia OR AMD OR Broadcom OR Micron OR TSMC OR Apple OR Microsoft OR Alphabet OR Amazon OR Meta OR Tesla)'
 
 SOURCES = [
     # Rychlé "squawk" headliny – hlavní zdroj breaking zpráv a výsledků dat
@@ -91,6 +111,8 @@ SOURCES = [
     # Velké tech / AI firmy (hýbou Nasdaqem a S&P 500) – projdou jen zprávy s katalyzátorem, viz COMPANY_WATCH
     # Šifrování a kyberbezpečnost (prolomení RSA, kvantové počítače, útoky na banky a burzy)
     {"name": "GN Šifrování & kyber", "url": _gnews('(encryption OR RSA OR cryptography OR cryptographers OR "post-quantum" OR "quantum computer" OR cyberattack OR hackers)'), "query": '(encryption OR RSA OR cryptography OR cryptographers OR "post-quantum" OR "quantum computer" OR cyberattack OR hackers)', "trust": 0, "google": True},
+    # Velké tech akcie ze VŠECH webů – i spekulace (např. Benzinga: vláda chce podíl v Nvidii)
+    {"name": "GN Tech (všechny weby)", "url": _gnews_all(_TECH_ALL_Q), "query": _TECH_ALL_Q, "all_sites": True, "trust": 0, "google": True},
     {"name": "GN Tech & AI", "url": _gnews('(Nvidia OR Apple OR Microsoft OR Alphabet OR Google OR Amazon OR Meta OR Tesla OR Broadcom OR AMD OR TSMC OR OpenAI OR Anthropic)'), "query": '(Nvidia OR Apple OR Microsoft OR Alphabet OR Google OR Amazon OR Meta OR Tesla OR Broadcom OR AMD OR TSMC OR OpenAI OR Anthropic)', "trust": 0, "google": True},
 ]
 
@@ -117,7 +139,7 @@ MUST_SEND = [
     r"\bemergency (rate )?(cut|hike|meeting)\b",
     r"\bECB (raises|cuts|hikes|lowers|holds|leaves|keeps)\b",
     r"\bmonetary policy decisions?\b",
-    r"\bOPEC\+? (agrees|decides|cuts|raises|boosts|extends)\b",
+    # (rozhodnutí OPEC+ už ne – ropa chodí jen v sobotním výběru)
     r"\bTrump\b.*\b(announces?|imposes?|slaps?|raises?|hikes?|threatens?|orders?)\b.*\btariffs?\b",
     r"\b\d{2,3}\s?(%|percent) tariffs?\b",
 ]
@@ -231,6 +253,7 @@ COMPANY_WATCH = {
             r"\bexport (controls?|curbs?|rules?|bans?|licen[cs]es?)\b|\bchips?\b.*\bChin(a|ese)\b|\bChin(a|ese)\b.*\bchips?\b|\bsmuggl\w*|\bHuawei\b",
             r"\b(CEO|chief executive|CFO)\b.*\b(resign|steps? down|ousted|fired|depart|exit|leav|quit|replac|successor|interim|reinstat|return)\w*|\b(new|interim|former|ex-) ?(CEO|chief executive|boss)\b|\bresign\w*|\bsteps? down\b|\bousted\b|\bdeparture\b|\brehir\w*|\breinstat\w*",
             r"\bearnings\b|\bresults\b|\bguidance\b|\boutlook\b|\bforecast\w*\b|\brevenue\b|\bquarterly\b|\bprofit warning\b|\bbeats?\b.*\bestimates\b|\bmiss(es|ed)?\b.*\bestimates\b",
+            r"\b(government|U\.?S\.?|Washington|Trump|White House|administration|federal|Commerce)\b.*\b(stake|equity|shareholder|ownership|nationaliz\w*)\b|\b(stake|equity|shareholder)\b.*\b(government|Washington|Trump|administration)\b",
             r"\bshort[- ]?sellers?\b|\bhalt(s|ed)?\b|\bdelist\w*|\bdebut\b|\bmarket (value|cap\w*)\b|\$\d+(\.\d+)? ?(billion|trillion|bn|tn)\b.*\b(wiped|erased|lost|shed)\b",
         ]),
         # velký pohyb akcie (≥ 5 %)
@@ -442,7 +465,6 @@ WEEK_DIGEST_MAX_PER_SIDE = 8
 DAY_DIGEST_CATEGORIES = [
     ("💻 AI / tech", "|".join(p for _n, p in COMPANY_WATCH["companies"]) + r"|\bAI\b|\bchips?\b|\bsemiconductors?\b|" + SECURITY_PATTERN, 5),
     ("🏦 Fed / dolar", r"\bFed\b|\bFed's\b|\bFOMC\b|\bPowell\b|\brate (hike|cut)s?\b|\bTreasur(y|ies)\b|\byields?\b|\bdollar\b|\binflation\b|\bCPI\b|\bPCE\b|\bpayrolls?\b|\bjobs\b|\bGDP\b|\bretail sales\b|\bBessent\b", 3),
-    ("🛢 Komodity", r"\boil\b|\bcrude\b|\bBrent\b|\bWTI\b|\bOPEC\b|\bgold\b|\bsilver\b|\bcopper\b|\bnatural gas\b|\btankers?\b|\brefiner\w*", 2),
     ("📈 Akcie", r"\bWall Street\b|\bstocks?\b|\bS&P\b|\bNasdaq\b|\bDow\b|\bVIX\b|\bvolatility\b|\bequit\w*|\bsell-?off\b", 2),
     ("🌍 Geopolitika", r"\bIran\w*|\bIsrael\w*|\bRussia\w*|\bUkrain\w*|\bChina\b|\bChinese\b|\bXi\b|\bPutin\b|\btariffs?\b|\bsanctions?\b|\bHormuz\b|\bmissiles?\b|\battacks?\b|\bHouthis?\b", 2),
 ]
