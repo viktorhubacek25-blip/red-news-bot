@@ -95,6 +95,8 @@ def load_state(path):
     st.setdefault("calendar", {"fetched_at": 0, "events": []})
     st.setdefault("health", {})
     st.setdefault("topic_sent", {})
+    for k in ("etf_snap", "etf_snap_date", "flows_date", "flows_day", "flows_fund_day", "flows_week"):
+        st.pop(k, None)  # toky do ETF zrušeny (12/2026)
     return st
 
 
@@ -853,41 +855,12 @@ def calendar_tasks(st, all_events, local_now, tg, silent):
                 log(f"Ranní 💰 selhalo: {e}")
                 if local_now.hour >= 11:
                     st["value_date"] = today
-        # Tichý ranní snímek iShares fondů (pro týdenní součet toků), jednou denně po 8:00
-        if (getattr(C, "ETF_FLOWS_WEEKLY", False) and local_now.hour >= 8
-                and st.get("etf_snap_date") != today):
-            try:
-                etf_histories(st)
-                st["etf_snap_date"] = today
-            except Exception as e:  # noqa: BLE001
-                log(f"Snímek ETF selhal: {e}")
-        # Ranní 💸 toky do ETF (čeká, až SPDR zveřejní data – obvykle kolem 7:15)
-        if (getattr(C, "ETF_FLOWS_MORNING", False) and local_now.hour >= C.DAILY_SUMMARY_HOUR
-                and st.get("flows_date") != today and st.get("value_date") == today
-                and local_now.weekday() in getattr(C, "MARKET_VALUE_MORNING_DAYS", [1, 2, 3, 4, 5])):
-            final = local_now.hour >= getattr(C, "ETF_FLOWS_WAIT_UNTIL", 11)
-            try:
-                msg, done = etf_flows_text(st, local_now, final=final)
-                if msg:
-                    done = tg.send(msg, silent=silent) or final
-                if done:
-                    st["flows_date"] = today
-            except Exception as e:  # noqa: BLE001
-                log(f"Ranní 💸 selhalo: {e}")
-                if final:
-                    st["flows_date"] = today
     # Večerní přehled na zítřek
     eh = getattr(C, "EVENING_SUMMARY_HOUR", None)
     if eh is not None and local_now.hour >= eh and st.get("evening_date") != today:
         msg = evening_summary(events, local_now, with_markets=True)
         if msg is None or tg.send(msg, silent=silent):
             st["evening_date"] = today
-            # Snímek iShares fondů (záloha, kdyby ranní stažení selhalo)
-            if getattr(C, "ETF_FLOWS_MORNING", False) or getattr(C, "ETF_FLOWS_WEEKLY", False):
-                try:
-                    etf_histories(st)
-                except Exception as e:  # noqa: BLE001
-                    log(f"Snímek ETF selhal: {e}")
             # Hned za ním 💰 za dnešek (jen v pracovní dny)
             if getattr(C, "MARKET_VALUE_EVENING", False) and local_now.weekday() < 5:
                 try:
@@ -912,6 +885,13 @@ def calendar_tasks(st, all_events, local_now, tg, silent):
             and local_now.weekday() in getattr(C, "DAY_DIGEST_DAYS", [0, 1, 2, 3, 4])):
         try:
             msg = day_digest(st, local_now)
+            try:
+                extra = bias_eval_lines(st, local_now)
+            except Exception as e:  # noqa: BLE001
+                extra = []
+                log(f"Vyhodnocení biasu selhalo: {e}")
+            if extra:
+                msg = "\n".join(([msg] if msg else []) + extra).strip()
             if msg is None or tg.send(msg, silent=silent):
                 st["digest_date"] = today
         except Exception as e:  # noqa: BLE001
@@ -1103,163 +1083,6 @@ def market_value_text(changes, title=None):
               "<i>Indexy = změna tržní kapitalizace (Nasdaq 100 a Dow jsou součástí S&amp;P 500, "
               "do součtu se nepočítají). Komodity = změna ceny × světové zásoby nebo roční produkce.</i>"]
     return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# 💸 Toky investorů do ETF (skutečně vložené / vybrané peníze)
-# ---------------------------------------------------------------------------
-SSGA_NAV_URL = ("https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/"
-                "etfs/us/navhist-us-en-{t}.xlsx")
-ISHARES_URL = "https://www.ishares.com/us/products/{path}"
-_MONTHS = {m: i for i, m in enumerate(
-    ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"], 1)}
-
-
-def _xlsx_rows(data):
-    """Minimalistické čtení prvního listu .xlsx (bez knihoven) → [{"A": ..., "B": ...}]."""
-    import io
-    import zipfile
-    z = zipfile.ZipFile(io.BytesIO(data))
-    strs = []
-    if "xl/sharedStrings.xml" in z.namelist():
-        ss = z.read("xl/sharedStrings.xml").decode("utf-8", "ignore")
-        strs = [html.unescape("".join(re.findall(r"<t[^>]*>([^<]*)</t>", si)))
-                for si in re.findall(r"<si>(.*?)</si>", ss, re.S)]
-    sheet = z.read("xl/worksheets/sheet1.xml").decode("utf-8", "ignore")
-    rows = []
-    for r in re.findall(r"<row[^>]*>(.*?)</row>", sheet, re.S):
-        row = {}
-        for col, attrs, val in re.findall(
-                r'<c r="([A-Z]+)\d+"([^>]*?)(?:/>|>(?:<f>[^<]*</f>)?(?:<v>([^<]*)</v>)?)', r):
-            if 't="s"' in attrs and val:
-                val = strs[int(val)] if int(val) < len(strs) else ""
-            row[col] = val
-        rows.append(row)
-    return rows
-
-
-def ssga_history(ticker):
-    """{datum: (počet akcií, NAV)} z historie SPDR fondu."""
-    out = {}
-    for row in _xlsx_rows(fetch_browser(SSGA_NAV_URL.format(t=ticker.lower()), timeout=40)):
-        m = re.fullmatch(r"(\d{1,2})-([A-Za-z]{3})-(\d{4})", (row.get("A") or "").strip())
-        if not m or m.group(2) not in _MONTHS:
-            continue
-        try:
-            out[datetime(int(m.group(3)), _MONTHS[m.group(2)], int(m.group(1))).date()] = (
-                float(row["C"]), float(row["B"]))
-        except (KeyError, ValueError, TypeError):
-            continue
-    return out
-
-
-def ishares_snapshot(path):
-    """(datum, počet akcií, NAV) z produktové stránky iShares."""
-    page = html.unescape(fetch_browser(ISHARES_URL.format(path=path), timeout=40).decode("utf-8", "ignore"))
-    m = re.search(r'"sharesOutstanding":\{[^{}]*?"formattedValue":"([\d,]+)"[^{}]*?'
-                  r'"formattedAsOfDate":"([A-Za-z]{3}) (\d{1,2}), (\d{4})"', page)
-    n = re.search(r'"value":([\d.]+)[^{}]*?"fullName":"fundHeader\.fundNav\.navAmount"', page)
-    if not m or not n or m.group(2) not in _MONTHS:
-        raise ValueError("na stránce iShares chybí počet akcií nebo NAV")
-    day = datetime(int(m.group(4)), _MONTHS[m.group(2)], int(m.group(3))).date()
-    return day, float(m.group(1).replace(",", "")), float(n.group(1))
-
-
-def etf_histories(st):
-    """Data všech fondů z ETF_FLOWS: {ticker: {datum: (akcie, NAV)}}; iShares doplní snímky do stavu."""
-    snaps = st.setdefault("etf_snap", {})
-    out = {}
-    for _group, funds in getattr(C, "ETF_FLOWS", []):
-        for ticker, src, _label in funds:
-            try:
-                if src == "ssga":
-                    out[ticker] = ssga_history(ticker)
-                    continue
-                if src.startswith("ishares:"):
-                    day, shares, nav = ishares_snapshot(src.split(":", 1)[1])
-                    s = snaps.setdefault(ticker, {})
-                    s[day.isoformat()] = [shares, nav]
-                    for k in sorted(s)[:-15]:
-                        del s[k]
-            except Exception as e:  # noqa: BLE001
-                log(f"ETF {ticker}: {e}")
-            if ticker in snaps:
-                out[ticker] = {datetime.fromisoformat(k).date(): tuple(v) for k, v in snaps[ticker].items()}
-    return out
-
-
-def _prev_weekday(d):
-    d -= timedelta(days=1)
-    while d.weekday() >= 5:
-        d -= timedelta(days=1)
-    return d
-
-
-def etf_flows_text(st, local_now, final=False, manual=False):
-    """Zpráva 💸 za poslední obchodní den.
-    Vrací (text | None, hotovo: bool). hotovo=False → data ještě nevyšla, zkusit později."""
-    funds_cfg = getattr(C, "ETF_FLOWS", [])
-    hist = etf_histories(st)
-    today = local_now.date()
-    # Obchodní kalendář = dny, za které SPDR zveřejnil data
-    ssga = [t for _g, fs in funds_cfg for t, src, _l in fs if src == "ssga" and hist.get(t)]
-    cal = sorted({d for t in ssga for d in hist[t] if d < today})
-    if not cal:
-        return None, final
-    day = cal[-1]
-    reported = st.setdefault("flows_fund_day", {})
-    if not manual:
-        if day < _prev_weekday(today) and not final:
-            return None, False                      # SPDR za včerejšek ještě nezveřejnil
-        if any(day not in hist[t] for t in ssga) and not final:
-            return None, False                      # některý SPDR fond ještě chybí
-        if st.get("flows_day", "") >= day.isoformat():
-            return None, True                       # tenhle den už byl poslán (např. svátek v USA)
-
-    def prev_day(d):
-        earlier = [x for x in cal if x < d]
-        return earlier[-1] if earlier else None
-
-    lines = [f"💸 <b>Toky investorů do ETF – {CZ_DAYS[day.weekday()]} {day.day}. {day.month}.</b> "
-             "<i>(skutečně vložené / vybrané peníze)</i>"]
-    totals, marks = [], {}
-    for group, funds in funds_cfg:
-        group_lines, total, counted = [], 0.0, 0
-        for ticker, _src, label in funds:
-            h = hist.get(ticker) or {}
-            # nejnovější den ≤ day, který ještě nebyl nahlášen a má předchozí obchodní den
-            cand = [d for d in sorted(h, reverse=True) if d <= day
-                    and (manual or d.isoformat() > reported.get(ticker, ""))
-                    and prev_day(d) in h]
-            name = f"{html.escape(label)} – {ticker}"
-            if not cand:
-                why = "sbírám data" if len(h) < 2 else "data zatím nevyšla"
-                group_lines.append(f"▫️ {name}: <i>{why}</i>")
-                continue
-            d = cand[0]
-            shares, nav = h[d]
-            flow = (shares - h[prev_day(d)][0]) * nav
-            arrow = "🟢" if flow > 0 else ("🔴" if flow < 0 else "⚪")
-            when = "" if d == day else f" <i>(za {CZ_DAYS[d.weekday()][:2]} {d.day}. {d.month}.)</i>"
-            group_lines.append(f"{arrow} {name}: <b>{fmt_usd_big(flow) if flow else '0 $'}</b>{when}")
-            total += flow
-            counted += 1
-            marks[ticker] = d.isoformat()
-        lines += ["", f"<b>{group}</b>"] + group_lines
-        if counted:
-            label = group.split(" ", 1)[-1].split(" (")[0]
-            lines.append(f"<b>Celkem {label.lower()}: {fmt_usd_big(total) if total else '0 $'}</b>")
-            totals.append(total)
-    if not totals:
-        return None, final
-    s = sum(totals)
-    lines += ["", f"Σ <b>Dohromady: {fmt_usd_big(s) if s else '0 $'}</b>",
-              "<i>🟢 = investoři do fondů peníze vložili, 🔴 = vybrali. Tok = změna počtu akcií fondu × NAV. "
-              "Jen velké ETF se zveřejněnými daty (SPDR, iShares); QQQ, VOO a ropné fondy chybí.</i>"]
-    if not manual:
-        reported.update(marks)
-        st["flows_day"] = day.isoformat()
-    return "\n".join(lines), True
 
 
 def weekly_changes(local_now, weeks_back=0):
@@ -1776,7 +1599,7 @@ def select_alerts(st, items, active_events):
     return picked
 
 
-def gnews_window(start, end):
+def gnews_window(start, end, split=True):
     """Titulky top agentur z Google News, které vyšly v okně start–end (místní čas)."""
     items, fails = [], 0
     for src in C.SOURCES:
@@ -1788,7 +1611,7 @@ def gnews_window(start, end):
         days = [start.date() + timedelta(days=k) for k in range((end.date() - start.date()).days + 1)]
         queries = [(src["query"], d, d + timedelta(days=1)) for d in days] if len(days) > 1 else \
             [(src["query"], start.date(), end.date() + timedelta(days=1))]
-        if src.get("split", True) and len(terms) > 1:
+        if split and src.get("split", True) and len(terms) > 1:
             queries += [(t_, start.date(), end.date() + timedelta(days=1)) for t_ in terms]
         for term, d0, d1 in queries:
             url = C.gnews_range(term, d0.isoformat(), d1.isoformat(), all_sites=src.get("all_sites", False))
@@ -1957,66 +1780,345 @@ def week_digest_text(st, local_now):
     groups = getattr(C, "DAILY_GROUPS", AI_GROUPS)
     entries = [e for e in st.get("digest_log", []) if e["t"] >= monday.timestamp() and e.get("group", "usd") in groups]
     oil = [e for e in st.get("oil_log", []) if e["t"] >= monday.timestamp()]
-    if not entries and not oil:
+    bias = bias_week_line(st, monday)
+    if not entries and not oil and not bias:
         return None
     friday = monday + timedelta(days=4)
     head = (f"🗞 <b>Novinky týdne {monday.day}. {monday.month}.–{friday.day}. {friday.month}.</b> "
             "<i>(nejsilnější zprávy z denních souhrnů, síla 0–10)</i>")
     return "\n".join([head] + _bull_bear_lines(entries, getattr(C, "WEEK_DIGEST_MAX_PER_SIDE", 8))
-                     + oil_week_lines(oil))
+                     + oil_week_lines(oil) + bias)
 
 
-def etf_weekly_text(st, local_now):
-    """💸 Součet toků do ETF za poslední celý obchodní týden (po–pá)."""
-    hist = etf_histories(st)
-    funds_cfg = getattr(C, "ETF_FLOWS", [])
-    ssga = [t for _g, fs in funds_cfg for t, src, _l in fs if src == "ssga" and hist.get(t)]
-    cal = sorted({d for t in ssga for d in hist[t] if d < local_now.date()})
-    if not cal:
-        return None
-    last = cal[-1]
-    monday = last - timedelta(days=last.weekday())
-    week_days = [d for d in cal if monday <= d <= last]
-    lines = [f"💸 <b>Toky investorů do ETF – týden {monday.day}. {monday.month}.–{last.day}. {last.month}.</b> "
-             "<i>(skutečně vložené / vybrané peníze)</i>"]
-    totals = []
-    for group, funds in funds_cfg:
-        group_lines, total, counted = [], 0.0, 0
-        for ticker, _src, label in funds:
-            h = hist.get(ticker) or {}
-            ds = sorted(h)
-            flow, n = 0.0, 0
-            for d in ds:
-                if not (monday <= d <= last):
-                    continue
-                prev = [x for x in ds if x < d]
-                if not prev:
-                    continue
-                flow += (h[d][0] - h[prev[-1]][0]) * h[d][1]
-                n += 1
-            name = f"{html.escape(label)} – {ticker}"
-            if not n:
-                group_lines.append(f"▫️ {name}: <i>sbírám data</i>")
+# ---------------------------------------------------------------------------
+# 🧭 Ranní bias pro indexy (US100/US500, US30)
+# ---------------------------------------------------------------------------
+NY_TZ = ZoneInfo("America/New_York")
+
+BIAS_PROMPT = """You are a pre-market analyst for a day trader of US index CFDs: US100/US500 (Nasdaq 100 and \
+S&P 500, traded as one) and US30 (Dow Jones). It is {now} Central European time, before the US cash open \
+(15:30 CET).
+
+Decide the more likely direction of each index for TODAY, measured from now until the US close (22:00 CET), \
+and how strong your conviction is. Use ONLY the data below:
+1. Index futures since yesterday's US cash close (the gap that is already priced in).
+2. Asia today, the dollar, other markets overnight; yesterday's yields and VIX.
+3. Big US tech stocks after hours (earnings / news reactions).
+4. Overnight news headlines (since yesterday's US close).
+5. Today's scheduled US events - these can reverse the direction intraday.
+6. Trend context (price vs 20/50-day averages, last 5 days).
+
+Rules:
+- "dir" is always "bull" or "bear", never neutral.
+- "score" 0-10 = conviction. 1-3 = weak or mixed signals, 4-6 = moderate, 7-8 = strong and aligned signals, \
+9-10 = rare overwhelming situation (major shock). Do not exaggerate - most days are 3-6.
+- A gap that already happened is not by itself a reason for continuation; judge whether the news supports \
+follow-through or a fade.
+- US30 can differ from US100/US500 (chip/AI news moves US100 much more; rotation into value stocks).
+- Base every reason on the concrete numbers or headlines given. Do not invent facts.
+
+Return ONLY a JSON object:
+{{"us100": {{"dir": "bull", "score": 5}},
+ "us30": {{"dir": "bear", "score": 3}},
+ "reasons": ["3-5 short bullet points in Czech, each with a concrete number or headline"],
+ "risk": "one short Czech sentence: the main risk that could flip the bias today (with CET time if scheduled)"}}
+
+DATA
+{data}
+"""
+
+
+def _yahoo_chart(symbol, rng, interval, prepost=False):
+    """[(ts, close)] + meta z Yahoo grafu."""
+    q = f"range={rng}&interval={interval}" + ("&includePrePost=true" if prepost else "")
+    url = f"https://query2.finance.yahoo.com/v8/finance/chart/{urllib.parse.quote(symbol)}?{q}"
+    res = json.loads(fetch(url, timeout=15))["chart"]["result"][0]
+    ts = res.get("timestamp") or []
+    closes = res["indicators"]["quote"][0].get("close") or []
+    bars = [(t, c) for t, c in zip(ts, closes) if c is not None]
+    if not bars:
+        raise ValueError("prázdná data")
+    return bars, res.get("meta", {})
+
+
+def last_us_close(when):
+    """Čas poslední uzavírky US trhu (16:00 New York) před okamžikem when."""
+    d = when.astimezone(NY_TZ)
+    for k in range(8):
+        day = (d - timedelta(days=k)).date()
+        close = datetime(day.year, day.month, day.day, 16, 0, tzinfo=NY_TZ)
+        if day.weekday() < 5 and close <= d:
+            return close
+    return d - timedelta(days=1)
+
+
+def since_close(symbol, close_ts):
+    """Cena teď vs. cena při US uzavírce. {last, chg (%), age (h od posledního obchodu)}."""
+    bars, _ = _yahoo_chart(symbol, "5d", "15m")
+    ref = [c for t, c in bars if t < close_ts]  # svíčka 15:45–16:00 → její close = cena v 16:00
+    last_t, last = bars[-1]
+    out = {"last": last, "chg": None, "age": (time.time() - last_t) / 3600}
+    if ref and last_t >= close_ts:
+        out["chg"] = (last / ref[-1] - 1) * 100
+    return out
+
+
+def _pct(x, digits=1):
+    if x is None:
+        return "—"
+    s = f"{x:+.{digits}f}".replace("-", "−").replace(".", ",")
+    return f"{s} %"
+
+
+def _num_cz(x, digits=2):
+    return f"{x:,.{digits}f}".replace(",", " ").replace(".", ",")
+
+
+def bias_market_data(local_now):
+    """Tržní data pro ranní bias: (řádky pro AI, řádky pro Telegram, ceny futures, stáří futures v h)."""
+    close = last_us_close(local_now)
+    close_ts = close.timestamp()
+    ai, tg = [], []
+    fut_prices, fut_chg, fut_age = {}, {}, None
+
+    rows = []
+    for name, sym in getattr(C, "MORNING_BIAS_FUTURES", []):
+        try:
+            d = since_close(sym, close_ts)
+            fut_prices[sym] = d["last"]
+            fut_chg[sym] = d["chg"]
+            fut_age = d["age"] if fut_age is None else min(fut_age, d["age"])
+            rows.append((name, d["chg"]))
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias {sym}: {e}")
+    if rows:
+        ai.append("Index futures since yesterday's US close: " + ", ".join(f"{n} {_pct(c, 2)}" for n, c in rows))
+        tg.append("<b>Futures od uzavírky:</b> " + " · ".join(f"{n} {_pct(c)}" for n, c in rows))
+
+    rows = []
+    for name, sym in getattr(C, "MORNING_BIAS_OVERNIGHT", []):
+        try:
+            rows.append((name, since_close(sym, close_ts)["chg"]))
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias {sym}: {e}")
+    if rows:
+        ai.append("Overnight since US close: " + ", ".join(f"{n} {_pct(c, 2)}" for n, c in rows))
+        tg.append("<b>Přes noc:</b> " + " · ".join(f"{n} {_pct(c)}" for n, c in rows))
+
+    rows = []
+    for name, sym in getattr(C, "MORNING_BIAS_ASIA", []):
+        try:
+            bars, _ = _yahoo_chart(sym, "5d", "1d")
+            if len(bars) >= 2 and datetime.fromtimestamp(bars[-1][0], TZ).date() == local_now.date():
+                rows.append((name, (bars[-1][1] / bars[-2][1] - 1) * 100))
+            else:
+                rows.append((name, None))
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias {sym}: {e}")
+    if rows:
+        ai.append("Asia today (vs previous close, may be still trading): "
+                  + ", ".join(f"{n} {_pct(c, 2) if c is not None else 'closed'}" for n, c in rows))
+        tg.append("<b>Asie:</b> " + " · ".join(f"{n} {_pct(c) if c is not None else 'zavřeno'}" for n, c in rows))
+
+    rows = []
+    for name, sym, kind in getattr(C, "MORNING_BIAS_DAILY", []):
+        try:
+            bars, _ = _yahoo_chart(sym, "5d", "1d")
+            last, prev = bars[-1][1], bars[-2][1]
+            if kind == "yield":
+                rows.append((f"{name} {_num_cz(last)} %", f"{(last - prev) * 100:+.0f} bp".replace("-", "−")))
+            else:
+                rows.append((f"{name} {_num_cz(last, 1)}", _pct((last / prev - 1) * 100)))
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias {sym}: {e}")
+    if rows:
+        ai.append("Yesterday's close: " + ", ".join(f"{a} ({b})" for a, b in rows))
+        tg.append("<b>Včera:</b> " + " · ".join(f"{a} ({b})" for a, b in rows))
+
+    rows = []
+    for name, sym in getattr(C, "MORNING_BIAS_TREND", []):
+        try:
+            bars, _ = _yahoo_chart(sym, "6mo", "1d")
+            cl = [c for _t, c in bars]
+            if len(cl) < 50:
                 continue
-            if abs(flow) < 5e5:
-                flow = 0.0
-            arrow = "🟢" if flow > 0 else ("🔴" if flow < 0 else "⚪")
-            part = "" if n >= len(week_days) else f" <i>({n} z {len(week_days)} dní)</i>"
-            group_lines.append(f"{arrow} {name}: <b>{fmt_usd_big(flow) if flow else '0 $'}</b>{part}")
-            total += flow
-            counted += 1
-        lines += ["", f"<b>{group}</b>"] + group_lines
-        if counted:
-            label_g = group.split(" ", 1)[-1].split(" (")[0]
-            lines.append(f"<b>Celkem {label_g.lower()}: {fmt_usd_big(total) if total else '0 $'}</b>")
-            totals.append(total)
-    if not totals:
+            last = cl[-1]
+            ma20, ma50 = sum(cl[-20:]) / 20, sum(cl[-50:]) / 50
+            rows.append(f"{name} {last:.0f}: {'above' if last > ma20 else 'below'} 20d avg ({ma20:.0f}), "
+                        f"{'above' if last > ma50 else 'below'} 50d avg ({ma50:.0f}), "
+                        f"last 5 days {_pct((last / cl[-6] - 1) * 100, 2)}, yesterday {_pct((last / cl[-2] - 1) * 100, 2)}")
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias {sym}: {e}")
+    if rows:
+        ai.append("Trend (cash index closes): " + "; ".join(rows))
+
+    rows = []
+    for name, sym in getattr(C, "MORNING_BIAS_STOCKS", []):
+        try:
+            bars, meta = _yahoo_chart(sym, "2d", "15m", prepost=True)
+            reg = meta.get("regularMarketPrice")
+            if reg:
+                rows.append((name, (bars[-1][1] / reg - 1) * 100))
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias {sym}: {e}")
+    if rows:
+        ai.append("Big tech after hours vs yesterday's close: " + ", ".join(f"{n} {_pct(c, 2)}" for n, c in rows))
+        big = [(n, c) for n, c in rows if abs(c) >= getattr(C, "MORNING_BIAS_AH_MIN", 1.5)]
+        if big:
+            tg.append("<b>After-hours:</b> " + " · ".join(f"{n} {_pct(c)}" for n, c in sorted(big, key=lambda x: -abs(x[1]))))
+    return ai, tg, fut_prices, fut_chg, fut_age
+
+
+def bias_news(st, items, local_now):
+    """Nejdůležitější titulky od včerejší US uzavírky (Google News + squawky + už poslané zprávy)."""
+    start = last_us_close(local_now).astimezone(TZ)
+    pool = []
+    try:
+        pool += gnews_window(start, local_now, split=False)
+    except Exception as e:  # noqa: BLE001
+        log(f"Bias: Google News selhal: {e}")
+    pool += [it for it in items or [] if (it.get("published") or 0) >= start.timestamp()]
+    for w in st.get("week_log", []):
+        if w["t"] >= start.timestamp():
+            pool.append({"title": w["title"], "publisher": w.get("pub", ""), "published": w["t"]})
+    out, toks = [], []
+    for it in sorted(pool, key=lambda x: -score_item(x, [], relevance=False)[0]):
+        if score_item(it, [], relevance=False)[0] < getattr(C, "DAY_DIGEST_MIN_SCORE", 5):
+            break
+        tk = tokens(it["title"])
+        if any(similarity(tk, t) >= C.DUPLICATE_SIMILARITY for t in toks):
+            continue
+        toks.append(tk)
+        out.append(it)
+        if len(out) >= getattr(C, "MORNING_BIAS_NEWS_MAX", 40):
+            break
+    return sorted(out, key=lambda x: x.get("published") or 0)
+
+
+def _bias_side(v):
+    try:
+        score = max(0, min(10, int(round(float(v.get("score", 0))))))
+    except (TypeError, ValueError):
+        score = 0
+    return {"dir": "bull" if str(v.get("dir", "")).lower().startswith("bull") else "bear", "score": score}
+
+
+def _bias_line(label, side):
+    icon, word = ("🟢", "Bullish") if side["dir"] == "bull" else ("🔴", "Bearish")
+    return f"{icon} <b>{label}: {word} {side['score']}/10</b>"
+
+
+def morning_bias(st, items, all_events, local_now, record=True):
+    """🧭 Ranní bias. Vrací text zprávy, nebo None (trh zavřený / chybí data)."""
+    ai_lines, tg_lines, fut_prices, fut_chg, fut_age = bias_market_data(local_now)
+    if not fut_prices:
+        raise RuntimeError("chybí data futures")
+    if fut_age is not None and fut_age > 4:
+        log(f"Bias: futures se neobchodují ({fut_age:.1f} h) – trh zavřený, bias neposílám")
         return None
-    s_ = sum(totals)
-    lines += ["", f"Σ <b>Dohromady za týden: {fmt_usd_big(s_) if s_ else '0 $'}</b>",
-              "<i>🟢 = investoři do fondů peníze vložili, 🔴 = vybrali. Tok = změna počtu akcií fondu × NAV, "
-              "sečteno po dnech. Jen velké ETF se zveřejněnými daty (SPDR, iShares).</i>"]
+    today = local_now.date()
+    evs = [e for e in daily_only(all_events) if event_date(e) == today]
+    cal_ai = [f"- {'all day' if e['all_day'] or e.get('holiday') else datetime.fromtimestamp(e['ts'], TZ).strftime('%H:%M')} "
+              f"{e['country']} {e['title']}{' (holiday)' if e.get('holiday') else ''} "
+              f"(forecast {e.get('forecast') or '-'}, previous {e.get('previous') or '-'})" for e in evs]
+    news = bias_news(st, items, local_now)
+    news_ai = [f"- {datetime.fromtimestamp(it['published'], TZ).strftime('%a %H:%M') if it.get('published') else ''} "
+               f"[{it.get('publisher') or ''}] {it['title']}" for it in news]
+    data = "\n".join(ai_lines
+                     + ["", "Today's scheduled US events (CET):"] + (cal_ai or ["- none"])
+                     + ["", "Overnight headlines (CET):"] + (news_ai or ["- none"]))
+    res = None
+    raw = call_claude(BIAS_PROMPT.format(now=local_now.strftime("%A %d.%m.%Y %H:%M"), data=data),
+                      max_tokens=1200, model=getattr(C, "MORNING_BIAS_MODEL", None))
+    if raw:
+        try:
+            res = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+        except ValueError as e:
+            log(f"Bias: nečitelná odpověď AI ({e}): {raw[:200]}")
+    head = f"🧭 <b>Ranní bias – {CZ_DAYS[today.weekday()]} {today.day}. {today.month}.</b>"
+    if res:
+        sides = {"us100": _bias_side(res.get("us100") or {}), "us30": _bias_side(res.get("us30") or {})}
+        lines = [head, _bias_line("US100/US500", sides["us100"]), _bias_line("US30", sides["us30"])]
+        reasons = [html.escape(str(r)) for r in (res.get("reasons") or [])][:5]
+        if reasons:
+            lines += ["", "<b>Proč:</b>"] + [f"• {r}" for r in reasons]
+        if res.get("risk"):
+            lines += ["", f"⚠️ <b>Riziko:</b> {html.escape(str(res['risk']))}"]
+        note = "<i>Bias = odhad AI směru od teď do zavírací 22:00, síla 0–10. Večer porovnám se skutečností.</i>"
+    else:
+        # bez AI: jen podle futures (slabší signál, síla max. 5)
+        def mech(sym_list):
+            chg = [c for c in sym_list if c is not None]
+            avg = sum(chg) / len(chg) if chg else 0
+            return {"dir": "bull" if avg >= 0 else "bear", "score": min(5, int(round(abs(avg) / 0.2)))}
+        sides = {"us100": mech([fut_chg.get("NQ=F"), fut_chg.get("ES=F")]), "us30": mech([fut_chg.get("YM=F")])}
+        lines = [head, _bias_line("US100/US500", sides["us100"]), _bias_line("US30", sides["us30"])]
+        note = "<i>AI teď není dostupná – bias jen podle futures (síla max. 5/10).</i>"
+    lines += [""] + tg_lines
+    timed = [e for e in evs if not e.get("holiday")]
+    if timed or any(e.get("holiday") for e in evs):
+        lines += ["", "📅 <b>Dnes:</b>"] + [fmt_event_line(e) for e in evs]
+    lines += ["", note]
+    if record:
+        log_ = [b for b in st.get("bias_log", []) if b["date"] != today.isoformat()]
+        log_.append({"date": today.isoformat(), "t": time.time(), "ref": fut_prices,
+                     "us100": sides["us100"], "us30": sides["us30"]})
+        st["bias_log"] = log_[-40:]
     return "\n".join(lines)
+
+
+def _bias_hit(side, chg):
+    return (chg > 0) == (side["dir"] == "bull")
+
+
+def bias_eval_lines(st, local_now):
+    """Večer: dnešní ranní bias vs. skutečný pohyb futures od ranní zprávy do uzavírky 22:00."""
+    entry = next((b for b in st.get("bias_log", []) if b["date"] == local_now.date().isoformat()), None)
+    if not entry or not entry.get("ref"):
+        return []
+    close = last_us_close(local_now)
+    if close.astimezone(TZ).date() != local_now.date():
+        return []
+    chg = {}
+    for sym, ref in entry["ref"].items():
+        try:
+            bars, _ = _yahoo_chart(sym, "2d", "15m")
+            at_close = [c for t, c in bars if t < close.timestamp()]
+            if at_close and ref:
+                chg[sym] = (at_close[-1] / ref - 1) * 100
+        except Exception as e:  # noqa: BLE001
+            log(f"Vyhodnocení biasu {sym}: {e}")
+    res = {}
+    big = [chg[s] for s in ("NQ=F", "ES=F") if s in chg]
+    if big:
+        res["us100"] = sum(big) / len(big)
+    if "YM=F" in chg:
+        res["us30"] = chg["YM=F"]
+    if not res:
+        return []
+    entry["res"] = res
+    lines = ["", "🧭 <b>Ranní bias vs. skutečnost</b> <i>(od ranní zprávy do 22:00)</i>"]
+    for key, label in (("us100", "US100/US500"), ("us30", "US30")):
+        if key in res:
+            side = entry[key]
+            icon, word = ("🟢", "Bullish") if side["dir"] == "bull" else ("🔴", "Bearish")
+            ok = "✅" if _bias_hit(side, res[key]) else "❌"
+            lines.append(f"{icon} {label} {word} {side['score']}/10 → {_pct(res[key])} {ok}")
+    return lines
+
+
+def bias_week_line(st, monday):
+    """Úspěšnost ranního biasu za týden (do sobotních Novinek týdne)."""
+    done = [b for b in st.get("bias_log", []) if b.get("res") and b["date"] >= monday.date().isoformat()]
+    if not done:
+        return []
+    parts = []
+    for key, label in (("us100", "US100/US500"), ("us30", "US30")):
+        rows = [b for b in done if key in b["res"]]
+        if rows:
+            hits = sum(_bias_hit(b[key], b["res"][key]) for b in rows)
+            parts.append(f"{label} {hits}/{len(rows)}")
+    return ["", "🧭 <b>Ranní bias tento týden sedl:</b> " + " · ".join(parts)]
 
 
 def glossary_text(local_now, cached_events=None):
@@ -2143,6 +2245,24 @@ def _replay_pick(rated_pairs, groups, oil, last_topic, per_day):
     return picked
 
 
+def bias_task(st, items, events, local_now, tg, silent):
+    """🧭 Ranní bias po–pá v MORNING_BIAS_HOUR (při výpadku zkouší do MORNING_BIAS_UNTIL)."""
+    today = local_now.date().isoformat()
+    if (not getattr(C, "MORNING_BIAS", False) or st.get("bias_date") == today
+            or local_now.weekday() not in getattr(C, "MORNING_BIAS_DAYS", [0, 1, 2, 3, 4])
+            or local_now.hour < getattr(C, "MORNING_BIAS_HOUR", 8)):
+        return
+    if local_now.hour >= getattr(C, "MORNING_BIAS_UNTIL", 11):
+        st["bias_date"] = today  # pozdě – dnešní bias už nemá smysl
+        return
+    try:
+        msg = morning_bias(st, items, events, local_now)
+        if msg is None or tg.send(msg, silent=silent):
+            st["bias_date"] = today
+    except Exception as e:  # noqa: BLE001
+        log(f"Ranní bias selhal (zkusím příště): {e}")
+
+
 def run(args):
     st = load_state(args.state)
     tg = Telegram(dry_run=args.dry_run)
@@ -2165,7 +2285,7 @@ def run(args):
             save_state(st, args.state)
             return
 
-    if getattr(args, "value", False) or getattr(args, "evening", False) or getattr(args, "flows", False) \
+    if getattr(args, "value", False) or getattr(args, "evening", False) or getattr(args, "bias", False) \
             or getattr(args, "digest", False) or getattr(args, "glossary", False):
         if args.value:
             tg.send(morning_value_text(local_now) or "💰 Data za včerejšek zatím nejsou k dispozici.")
@@ -2173,9 +2293,9 @@ def run(args):
             tg.send(glossary_text(local_now, events))
         if args.digest:
             tg.send(day_digest(st, local_now) or "🗞 Souhrn zpráv: dnes nic k odeslání.")
-        if args.flows:
-            msg = etf_weekly_text(st, local_now)
-            tg.send(msg or "💸 Data o tocích do ETF zatím nejsou k dispozici.")
+        if args.bias:
+            tg.send(morning_bias(st, items, events, local_now)
+                    or "🧭 Ranní bias: US trh je dnes zavřený (futures se neobchodují).")
         if args.evening:
             msg = evening_summary(daily_only(events), local_now, with_markets=True)
             tg.send(msg or "📅 Večerní přehled: nic k odeslání.")
@@ -2210,6 +2330,7 @@ def run(args):
         return
 
     active = calendar_tasks(st, events, local_now, tg, silent)
+    bias_task(st, items, events, local_now, tg, silent)
     picked = select_alerts(st, items, active)
 
     if picked:
@@ -2240,17 +2361,6 @@ def run(args):
                     tg.send(msg, silent=silent)
             except Exception as e:  # noqa: BLE001
                 log(f"Novinky týdne selhaly: {e}")
-    # Týdenní toky do ETF (sobota, po zveřejnění pátečních dat)
-    if (getattr(C, "ETF_FLOWS_WEEKLY", False) and local_now.weekday() == C.WEEKLY_REPORT_WEEKDAY
-            and local_now.hour >= C.WEEKLY_REPORT_HOUR and st.get("flows_week") != wkey):
-        try:
-            msg = etf_weekly_text(st, local_now)
-            if msg is None or tg.send(msg, silent=silent):
-                st["flows_week"] = wkey
-        except Exception as e:  # noqa: BLE001
-            log(f"Týdenní toky ETF selhaly: {e}")
-            if local_now.hour >= 14:
-                st["flows_week"] = wkey
 
     save_state(st, args.state)
     log(f"Hotovo: {len(items)} položek, posláno {len(picked)}.")
@@ -2279,7 +2389,7 @@ def main():
     ap.add_argument("--weeks-back", type=int, default=0, help="souhrn za N týdnů zpět (1 = minulý týden)")
     ap.add_argument("--value", action="store_true", help="pošle ranní 💰 za včerejšek hned")
     ap.add_argument("--evening", action="store_true", help="pošle večerní přehled (trhy + zítřek) hned")
-    ap.add_argument("--flows", action="store_true", help="pošle ranní 💸 toky do ETF hned")
+    ap.add_argument("--bias", action="store_true", help="pošle ranní 🧭 bias pro indexy hned")
     ap.add_argument("--digest", action="store_true", help="pošle souhrn zpráv dne po kategoriích hned")
     ap.add_argument("--glossary", action="store_true", help="pošle nedělní slovníček zkratek hned")
     ap.add_argument("--replay-from", help="zpětná ukázka zpráv od (místní čas, 'YYYY-MM-DD HH:MM')")

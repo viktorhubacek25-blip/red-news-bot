@@ -420,32 +420,29 @@ MARKET_VALUE = {
     "Zemní plyn": ("qty", 39e9, True, "roční produkce USA"),  # MMBtu (Henry Hub ~ US produkce)
 }
 
-# Ranní zpráva „💸 Toky investorů do ETF“ – kolik peněz investoři SKUTEČNĚ vložili / vybrali
-# za předchozí obchodní den. Tok = změna počtu akcií fondu × NAV (cena podílu).
-# Posílá se ve stejné dny jako ranní 💰 (MARKET_VALUE_MORNING_DAYS), jakmile vyjdou data
-# (SPDR zveřejňuje kolem 7:15). Když data do ETF_FLOWS_WAIT_UNTIL hodin nevyjdou, pošle co má.
-ETF_FLOWS_MORNING = False   # denní ranní zprávu nechceme – jen týdenní (ETF_FLOWS_WEEKLY)
-ETF_FLOWS_WEEKLY = True     # v sobotu (WEEKLY_REPORT_HOUR) součet toků za uplynulý týden
-ETF_FLOWS_WAIT_UNTIL = 11
-# (skupina, [(ticker, zdroj, popis)])
-#   "ssga"          = SPDR / State Street – stahuje se celá historie (funguje hned)
-#   "ishares:<cesta>" = iShares – jen aktuální stav, bot si ukládá denní snímky
-#                     (první den „sbírám data“, od dalšího dne toky)
-# QQQ (Invesco), VOO (Vanguard) a ropné ETF data zdarma strojově nezveřejňují.
-ETF_FLOWS = [
-    ("📈 Akcie", [
-        ("SPY", "ssga", "S&P 500"),
-        ("IVV", "ishares:239726/ishares-core-sp-500-etf", "S&P 500"),
-        ("SPYM", "ssga", "S&P 500"),
-        ("DIA", "ssga", "Dow Jones"),
-    ]),
-    ("🥇 Komodity (drahé kovy)", [
-        ("GLD", "ssga", "Zlato"),
-        ("IAU", "ishares:239561/ishares-gold-trust-fund", "Zlato"),
-        ("GLDM", "ssga", "Zlato"),
-        ("SLV", "ishares:239855/ishares-silver-trust-fund", "Stříbro"),
-    ]),
-]
+# ---------------------------------------------------------------------------
+# 🧭 RANNÍ BIAS PRO INDEXY (po–pá) – samostatná zpráva: 🟢/🔴 + síla 0–10
+# Zdroje: futures od včerejší US uzavírky, Asie, dolar / výnosy / VIX, after-hours velkých
+# tech firem, zprávy přes noc, dnešní kalendář a trend. Verdikt dělá AI (MORNING_BIAS_MODEL).
+# Večer v souhrnu dne přijde porovnání se skutečností, v sobotu úspěšnost za týden.
+# ---------------------------------------------------------------------------
+MORNING_BIAS = True
+MORNING_BIAS_HOUR = 8
+MORNING_BIAS_UNTIL = 11          # když do té doby nevyjde (výpadek), dnešní bias se už neposílá
+MORNING_BIAS_DAYS = [0, 1, 2, 3, 4]
+MORNING_BIAS_MODEL = "claude-sonnet-5-5"
+MORNING_BIAS_NEWS_MAX = 40       # kolik nejdůležitějších titulků přes noc dostane AI
+# (název, Yahoo symbol) – změna od včerejší uzavírky US trhu (22:00 našeho času)
+MORNING_BIAS_FUTURES = [("US100", "NQ=F"), ("US500", "ES=F"), ("US30", "YM=F")]
+MORNING_BIAS_OVERNIGHT = [("DXY", "DX-Y.NYB"), ("EUR/USD", "EURUSD=X"), ("Ropa WTI", "CL=F"),
+                          ("Zlato", "GC=F"), ("Bitcoin", "BTC-USD")]
+MORNING_BIAS_ASIA = [("Nikkei", "^N225"), ("Kospi", "^KS11"), ("Tchaj-wan", "^TWII"), ("Hang Seng", "^HSI")]
+MORNING_BIAS_DAILY = [("US 10Y výnos", "^TNX", "yield"), ("VIX", "^VIX", "price")]  # včerejší závěr
+MORNING_BIAS_TREND = [("US100", "^NDX"), ("US500", "^GSPC"), ("US30", "^DJI")]
+MORNING_BIAS_STOCKS = [("Nvidia", "NVDA"), ("AMD", "AMD"), ("Broadcom", "AVGO"), ("Micron", "MU"),
+                       ("TSMC", "TSM"), ("Apple", "AAPL"), ("Microsoft", "MSFT"), ("Alphabet", "GOOGL"),
+                       ("Amazon", "AMZN"), ("Meta", "META"), ("Tesla", "TSLA")]
+MORNING_BIAS_AH_MIN = 1.5        # after-hours pohyb akcie (%), od kterého se ve zprávě zmíní
 
 # Souhrn zpráv dne po kategoriích – po zavření US trhu (22:00), po–pá.
 # Bere titulky top agentur z Google News za celý den, vybere nejdůležitější podle skóre.
