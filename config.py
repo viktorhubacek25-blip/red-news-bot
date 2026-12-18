@@ -92,7 +92,9 @@ def _gnews_all(query):
     return f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
 
 
-_TECH_ALL_Q = '(Nvidia OR AMD OR Broadcom OR Micron OR TSMC OR Apple OR Microsoft OR Alphabet OR Amazon OR Meta OR Tesla)'
+# čipové firmy + katalyzátor (široký dotaz bez katalyzátoru vrací hlavně šum a důležité zprávy v něm zapadnou)
+_TECH_ALL_Q = ('(Nvidia OR AMD OR Broadcom OR Micron OR TSMC) (stake OR probe OR ban OR investigation OR export '
+               'OR charges OR tariff OR SEC OR DOJ OR government OR Trump OR Washington)')
 
 SOURCES = [
     # Rychlé "squawk" headliny – hlavní zdroj breaking zpráv a výsledků dat
@@ -111,8 +113,8 @@ SOURCES = [
     # Velké tech / AI firmy (hýbou Nasdaqem a S&P 500) – projdou jen zprávy s katalyzátorem, viz COMPANY_WATCH
     # Šifrování a kyberbezpečnost (prolomení RSA, kvantové počítače, útoky na banky a burzy)
     {"name": "GN Šifrování & kyber", "url": _gnews('(encryption OR RSA OR cryptography OR cryptographers OR "post-quantum" OR "quantum computer" OR cyberattack OR hackers)'), "query": '(encryption OR RSA OR cryptography OR cryptographers OR "post-quantum" OR "quantum computer" OR cyberattack OR hackers)', "trust": 0, "google": True},
-    # Velké tech akcie ze VŠECH webů – i spekulace (např. Benzinga: vláda chce podíl v Nvidii)
-    {"name": "GN Tech (všechny weby)", "url": _gnews_all(_TECH_ALL_Q), "query": _TECH_ALL_Q, "all_sites": True, "trust": 0, "google": True},
+    # Čipové akcie ze VŠECH webů, jen s katalyzátorem – i spekulace (např. Benzinga: vláda chce podíl v Nvidii)
+    {"name": "GN Tech (všechny weby)", "url": _gnews_all(_TECH_ALL_Q), "query": _TECH_ALL_Q, "split": False, "all_sites": True, "trust": 0, "google": True},
     {"name": "GN Tech & AI", "url": _gnews('(Nvidia OR Apple OR Microsoft OR Alphabet OR Google OR Amazon OR Meta OR Tesla OR Broadcom OR AMD OR TSMC OR OpenAI OR Anthropic)'), "query": '(Nvidia OR Apple OR Microsoft OR Alphabet OR Google OR Amazon OR Meta OR Tesla OR Broadcom OR AMD OR TSMC OR OpenAI OR Anthropic)', "trust": 0, "google": True},
 ]
 

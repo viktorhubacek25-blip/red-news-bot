@@ -1380,36 +1380,38 @@ opinion, human-interest stories, repeats, rumours without substance.
 - "dir": "bull" or "bear" - the more likely direction for "asset". Never neutral: always choose one.
 - "spec": true if the headline is a rumour, unconfirmed report, question or speculation, otherwise false.
 - "cz": the headline translated into natural, concise Czech (keep names and tickers).
+- "repeat": true if the headline reports the same event or story as one in "Already sent" below or as an \
+EARLIER headline in this list, without materially new information; otherwise false.
 
 Return ONLY a JSON array, no other text.
-
-Headlines:
 """
 
 AI_GROUPS = {"usd", "indices", "tech", "oil", "commodities", "other"}
 
 
-def ai_rate(items, model=None, chunk=25):
-    """Claude ohodnotí titulky: [{impact, dir, asset, group, spec, cz}] ve stejném pořadí.
-    None = AI nedostupná. Velké seznamy posílá po dávkách."""
+def ai_rate(items, model=None, chunk=25, recent=None):
+    """Claude ohodnotí titulky: [{impact, dir, asset, group, spec, repeat, cz}] ve stejném pořadí.
+    recent = titulky už poslané traderovi (pro rozpoznání opakování). None = AI nedostupná."""
     if not items:
         return []
     out = []
     for k in range(0, len(items), chunk):
-        part = _ai_rate_chunk(items[k:k + chunk], model)
+        part = _ai_rate_chunk(items[k:k + chunk], model, recent)
         if part is None:
             return None
         out += part
     return out
 
 
-def _ai_rate_chunk(items, model=None):
+def _ai_rate_chunk(items, model=None, recent=None):
     lines = []
     for n, it in enumerate(items):
         when = fmt_time(it.get("published")) if it.get("published") else ""
         src = it.get("publisher") or it.get("source") or ""
         lines.append(f"{n}. [{src}{', ' + when if when else ''}] {it['title'][:300]}")
-    text = call_claude(AI_RATE_PROMPT + "\n".join(lines), max_tokens=min(12000, 260 * len(items) + 200),
+    sent = "\n".join(f"- {t[:200]}" for t in (recent or [])[-25:]) or "(nothing)"
+    prompt = AI_RATE_PROMPT + f"\nAlready sent (last hours):\n{sent}\n\nHeadlines:\n" + "\n".join(lines)
+    text = call_claude(prompt, max_tokens=min(12000, 270 * len(items) + 200),
                        model=model or getattr(C, "ALERT_AI_MODEL", "claude-haiku-5-5"))
     if not text:
         return None
@@ -1432,6 +1434,7 @@ def _ai_rate_chunk(items, model=None):
                     "asset": str(o.get("asset", ""))[:30],
                     "group": g if g in AI_GROUPS else "other",
                     "spec": bool(o.get("spec", False)),
+                    "repeat": bool(o.get("repeat", False)),
                     "cz": str(o.get("cz", "")).strip()[:400],
                 }
         except (TypeError, ValueError, AttributeError):
@@ -1455,7 +1458,7 @@ def ai_badge(ai):
 
 def log_oil(st, it, ai):
     """Zprávu o ropě si zapamatuje pro sobotní výběr (WEEKLY_OIL_MAX nejdůležitějších)."""
-    if not ai or ai.get("group") != "oil" or ai["impact"] < getattr(C, "WEEKLY_OIL_MIN", 5):
+    if not ai or ai.get("group") != "oil" or ai.get("repeat") or ai["impact"] < getattr(C, "WEEKLY_OIL_MIN", 5):
         return
     lst = st.setdefault("oil_log", [])
     if any(e["title"] == it["title"] for e in lst):
@@ -1721,7 +1724,8 @@ def select_alerts(st, items, active_events):
     use_ai = False
     cands = [x for x in scored_all if x[0] >= C.SCORE_THRESHOLD and x[0] < 99][:15]
     if getattr(C, "ALERT_AI", False) and cands:
-        rated = ai_rate([it for _s, it, _r in cands])
+        recent = [x.get("title", "") for x in st["sent"] if t - x["t"] < 12 * 3600 and x.get("title")]
+        rated = ai_rate([it for _s, it, _r in cands], recent=recent)
         if rated is not None:
             use_ai = True
             for (_s, it, _r), ai in zip(cands, rated):
@@ -1738,6 +1742,9 @@ def select_alerts(st, items, active_events):
                 continue
             if it["ai"]["group"] not in getattr(C, "DAILY_GROUPS", AI_GROUPS):
                 log(f"MIMO [{it['ai']['group']}] {it['title']}")
+                continue
+            if it["ai"].get("repeat"):
+                log(f"OPAK {it['title']}")
                 continue
         elif score < 99:
             if FALLBACK_SKIP_RE and FALLBACK_SKIP_RE.search(it["title"]) and not (
@@ -1781,7 +1788,8 @@ def gnews_window(start, end):
         days = [start.date() + timedelta(days=k) for k in range((end.date() - start.date()).days + 1)]
         queries = [(src["query"], d, d + timedelta(days=1)) for d in days] if len(days) > 1 else \
             [(src["query"], start.date(), end.date() + timedelta(days=1))]
-        queries += [(t_, start.date(), end.date() + timedelta(days=1)) for t_ in (terms if len(terms) > 1 else [])]
+        if src.get("split", True) and len(terms) > 1:
+            queries += [(t_, start.date(), end.date() + timedelta(days=1)) for t_ in terms]
         for term, d0, d1 in queries:
             url = C.gnews_range(term, d0.isoformat(), d1.isoformat(), all_sites=src.get("all_sites", False))
             try:
@@ -2084,23 +2092,45 @@ def replay(tg, start, end):
     # u dlouhých oken jen nejsilnější kandidáti (podle pravidel), pak zpět chronologicky
     cands = sorted(sorted(cands, key=lambda x: -x[0])[:175], key=lambda x: x[1]["published"])
     when = f"{start.day}. {start.month}. {start:%H:%M} – {end.day}. {end.month}. {end:%H:%M}"
-    rated = ai_rate([it for _s, it in cands]) if cands else []
-    if rated is None:
-        tg.send(f"🔁 Zpětná ukázka {when}: AI hodnocení je nedostupné, nic neposílám.")
-        return
     picked, oil, last_topic, per_day = [], [], {}, {}
     groups = getattr(C, "DAILY_GROUPS", AI_GROUPS)
-    for (score, it), ai in zip(cands, rated):
+    by_day = {}
+    for score, it in cands:
+        by_day.setdefault(datetime.fromtimestamp(it["published"], TZ).date(), []).append((score, it))
+    rated_all = []
+    for day_, lst in sorted(by_day.items()):
+        cutoff = datetime.combine(day_, datetime.min.time(), TZ).timestamp() - 12 * 3600
+        recent = [it["title"] for _s, it in picked if it["published"] >= cutoff]
+        rated = ai_rate([it for _s, it in lst], recent=recent)
+        if rated is None:
+            tg.send(f"🔁 Zpětná ukázka {when}: AI hodnocení je nedostupné, nic neposílám.")
+            return
+        rated_all = list(zip(lst, rated))
+        picked += _replay_pick(rated_all, groups, oil, last_topic, per_day)
+    picked.sort(key=lambda x: x[1]["published"])
+    tg.send(f"🔁 <b>Zpětně: zprávy {when}</b>\n<i>Podle nových pravidel: jen USD, US100/US500, US30 a tech akcie, "
+            f"hodnocení ≥ {getattr(C, 'ALERT_AI_MIN', 7)}/10 – {len(picked)} zpráv. Zdroj: Google News "
+            "(rychlé squawky FinancialJuice zpětně dostupné nejsou).</i>")
+    for score, it in picked:
+        tg.send(format_alert(it, score), silent=True)
+    lines = oil_week_lines(oil)
+    if lines:
+        tg.send("\n".join(lines).strip(), silent=True)
+
+
+def _replay_pick(rated_pairs, groups, oil, last_topic, per_day):
+    picked = []
+    for (score, it), ai in rated_pairs:
         if not ai:
             continue
         it["ai"] = ai
-        if ai["group"] == "oil" and ai["impact"] >= getattr(C, "WEEKLY_OIL_MIN", 5):
+        if ai["group"] == "oil" and not ai.get("repeat") and ai["impact"] >= getattr(C, "WEEKLY_OIL_MIN", 5):
             oil.append(dict(ai, t=it["published"], title=it["title"], pub=it.get("publisher") or "",
                             link=it.get("link", "")))
         day = datetime.fromtimestamp(it["published"], TZ).date()
         over_cap = per_day.get(day, 0) >= getattr(C, "DAILY_SOFT_CAP", 99)
         need = getattr(C, "ALERT_AI_MIN_AFTER_CAP" if over_cap else "ALERT_AI_MIN", 7)
-        if ai["group"] not in groups or ai["impact"] < need:
+        if ai["group"] not in groups or ai["impact"] < need or ai.get("repeat"):
             continue
         topic = next((tc for tc in TOPICS_RE if tc[1].search(it["title"])), None)
         if topic:
@@ -2110,14 +2140,7 @@ def replay(tg, start, end):
         per_day[day] = per_day.get(day, 0) + 1
         picked.append((score, it))
         log(f"REPLAY [{ai['impact']}/10 {ai['group']}] {it['title']}")
-    tg.send(f"🔁 <b>Zpětně: zprávy {when}</b>\n<i>Podle nových pravidel: jen USD, US100/US500, US30 a tech akcie, "
-            f"hodnocení ≥ {getattr(C, 'ALERT_AI_MIN', 7)}/10 – {len(picked)} zpráv. Zdroj: Google News "
-            "(rychlé squawky FinancialJuice zpětně dostupné nejsou).</i>")
-    for score, it in picked:
-        tg.send(format_alert(it, score), silent=True)
-    lines = oil_week_lines(oil)
-    if lines:
-        tg.send("\n".join(lines).strip(), silent=True)
+    return picked
 
 
 def run(args):
