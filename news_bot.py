@@ -447,11 +447,17 @@ def setup_bot_profile(tg):
             f"Content-Type: image/jpeg\r\n\r\n").encode() + img + f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request(f"https://api.telegram.org/bot{tg.token}/setMyProfilePhoto", data=body,
                                  headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            log(f"setMyProfilePhoto: {r.read().decode(errors='ignore')[:200]}")
-    except urllib.error.HTTPError as e:
-        log(f"setMyProfilePhoto chyba {e.code}: {e.read().decode(errors='ignore')[:300]}")
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                log(f"setMyProfilePhoto: {r.read().decode(errors='ignore')[:200]}")
+            return
+        except urllib.error.HTTPError as e:
+            log(f"setMyProfilePhoto chyba {e.code}: {e.read().decode(errors='ignore')[:300]}")
+            return
+        except Exception as e:  # noqa: BLE001
+            log(f"setMyProfilePhoto pokus {attempt + 1}: {e}")
+            time.sleep(5)
 
 
 def split_message(text, limit=3900):
