@@ -339,6 +339,10 @@ CALENDAR_ALWAYS = [r"Crude Oil Inventories", r"OPEC"]
 # Svátky / bank holidays (banky zavřené = nižší likvidita) – pro tyto měny
 HOLIDAY_CURRENCIES = ["USD", "EUR", "GBP", "JPY", "CNY", "CHF", "CAD", "AUD"]
 
+# Vzhled bota v Telegramu (nastaví se ručně workflow „Nastavit vzhled bota“)
+BOT_NAME = "📰 Red News"
+BOT_AVATAR = "assets/avatar.jpg"   # zdroj obrázku: assets/avatar.swift
+
 # Ranní přehled dne (místní čas). None = vypnuto.
 DAILY_SUMMARY_HOUR = 7
 # Večerní přehled – události na zítřek (místní čas). None = vypnuto.
@@ -443,6 +447,12 @@ MORNING_BIAS_STOCKS = [("Nvidia", "NVDA"), ("AMD", "AMD"), ("Broadcom", "AVGO"),
                        ("TSMC", "TSM"), ("Apple", "AAPL"), ("Microsoft", "MSFT"), ("Alphabet", "GOOGL"),
                        ("Amazon", "AMZN"), ("Meta", "META"), ("Tesla", "TSLA")]
 MORNING_BIAS_AH_MIN = 1.5        # after-hours pohyb akcie (%), od kterého se ve zprávě zmíní
+# Aktualizace biasu před otevřením US trhu (15:30): ranní verdikt + co se od rána změnilo
+# (data ve 14:30, premarket velkých firem, futures od rána, Evropa, nové zprávy). Vypnout = False.
+BIAS_UPDATE = True
+BIAS_UPDATE_TIME = (15, 15)      # (hodina, minuta) místního času
+BIAS_UPDATE_UNTIL = (15, 50)     # když do té doby nevyjde, dnes se už neposílá
+BIAS_UPDATE_EUROPE = [("DAX", "^GDAXI"), ("Euro Stoxx 50", "^STOXX50E")]
 
 # Souhrn zpráv dne po kategoriích – po zavření US trhu (22:00), po–pá.
 # Bere titulky top agentur z Google News za celý den, vybere nejdůležitější podle skóre.

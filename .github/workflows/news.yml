@@ -26,9 +26,10 @@ on:
         type: boolean
         default: false
       bias:
-        description: "Poslat ranní 🧭 bias pro indexy (bullish/bearish 0–10) hned"
-        type: boolean
-        default: false
+        description: "Poslat 🧭 bias pro indexy hned (ráno = ranní, 15:15 = před otevřením US trhu)"
+        type: choice
+        options: ["ne", "ráno", "15:15"]
+        default: "ne"
       digest:
         description: "Poslat souhrn dne (🟢 bullish / 🔴 bearish) hned"
         type: boolean
@@ -74,7 +75,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           REPLAY_FROM: ${{ github.event_name == 'workflow_dispatch' && inputs.replay_from || '' }}
           REPLAY_TO: ${{ github.event_name == 'workflow_dispatch' && inputs.replay_to || '' }}
-        run: python3 news_bot.py ${REPLAY_FROM:+--replay-from "$REPLAY_FROM" --replay-to "$REPLAY_TO"} ${{ (github.event_name == 'workflow_dispatch' && inputs.test) && '--test' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.weekly) && '--weekly' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.weekly_last) && '--weeks-back 1' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.value) && '--value' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.evening) && '--evening' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.bias) && '--bias' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.digest) && '--digest' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.glossary) && '--glossary' || '' }}
+        run: python3 news_bot.py ${REPLAY_FROM:+--replay-from "$REPLAY_FROM" --replay-to "$REPLAY_TO"} ${{ (github.event_name == 'workflow_dispatch' && inputs.test) && '--test' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.weekly) && '--weekly' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.weekly_last) && '--weeks-back 1' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.value) && '--value' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.evening) && '--evening' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.bias == 'ráno') && '--bias' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.bias == '15:15') && '--bias-update' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.digest) && '--digest' || '' }} ${{ (github.event_name == 'workflow_dispatch' && inputs.glossary) && '--glossary' || '' }}
 
       - name: Uložit stav
         if: always()

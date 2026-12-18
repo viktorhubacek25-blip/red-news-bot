@@ -1,0 +1,20 @@
+name: Nastavit vzhled bota
+
+# Jednorázově: nastaví botovi jméno (BOT_NAME v config.py) a profilovou fotku (assets/avatar.jpg).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Nastavit jméno a fotku
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python3 news_bot.py --setup-bot
