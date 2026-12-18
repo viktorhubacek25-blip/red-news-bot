@@ -2081,6 +2081,8 @@ def replay(tg, start, end):
             continue
         toks.append(tk)
         cands.append((score, it))
+    # u dlouhých oken jen nejsilnější kandidáti (podle pravidel), pak zpět chronologicky
+    cands = sorted(sorted(cands, key=lambda x: -x[0])[:175], key=lambda x: x[1]["published"])
     when = f"{start.day}. {start.month}. {start:%H:%M} – {end.day}. {end.month}. {end:%H:%M}"
     rated = ai_rate([it for _s, it in cands]) if cands else []
     if rated is None:
