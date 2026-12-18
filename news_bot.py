@@ -1166,6 +1166,8 @@ def call_claude(prompt, max_tokens=1800, model=None, effort=None, timeout=90):
         if data.get("stop_reason") == "refusal":
             log("Claude API: odmítnuto")
             return None
+        if data.get("stop_reason") == "max_tokens":
+            log(f"Claude API: odpověď useknutá na limitu {max_tokens} tokenů")
         return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text").strip() or None
     except urllib.error.HTTPError as e:
         log(f"Claude API chyba {e.code}: {e.read().decode(errors='ignore')[:300]}")
@@ -1226,6 +1228,20 @@ def ai_rate(items, model=None, chunk=25, recent=None):
     return out
 
 
+def _json_objects(text):
+    """Všechny celé JSON objekty {…} z textu (i z useknutého pole)."""
+    dec, out, i = json.JSONDecoder(), [], text.find("{")
+    while i != -1:
+        try:
+            obj, end = dec.raw_decode(text, i)
+            if isinstance(obj, dict):
+                out.append(obj)
+            i = text.find("{", end)
+        except ValueError:
+            i = text.find("{", i + 1)
+    return out
+
+
 def _ai_rate_chunk(items, model=None, recent=None):
     lines = []
     for n, it in enumerate(items):
@@ -1241,8 +1257,11 @@ def _ai_rate_chunk(items, model=None, recent=None):
     try:
         arr = json.loads(text[text.index("["):text.rindex("]") + 1])
     except (ValueError, json.JSONDecodeError) as e:
-        log(f"AI hodnocení: nečitelná odpověď ({e}): {text[:200]}")
-        return None
+        arr = _json_objects(text)  # useknutá odpověď → vezmi aspoň celé objekty
+        if not arr:
+            log(f"AI hodnocení: nečitelná odpověď ({e}): {text[:200]!r}")
+            return None
+        log(f"AI hodnocení: neúplná odpověď, použito {len(arr)}/{len(items)} hodnocení")
     out = [None] * len(items)
     for o in arr:
         try:
@@ -1559,9 +1578,10 @@ def select_alerts(st, items, active_events):
             log("AI hodnocení nedostupné – používám přísnější práh pravidel")
     for score, it, reasons in scored_all:
         over_cap = bool(cap and sent_today + len(picked) >= cap)
-        if score < 99 and use_ai:
+        # bez AI hodnocení (výpadek nebo useknutá odpověď) → přísnější pravidla níže
+        if score < 99 and use_ai and it.get("ai"):
             need = getattr(C, "ALERT_AI_MIN_AFTER_CAP" if over_cap else "ALERT_AI_MIN", 7)
-            if score < C.SCORE_THRESHOLD or not it.get("ai") or it["ai"]["impact"] < need:
+            if score < C.SCORE_THRESHOLD or it["ai"]["impact"] < need:
                 continue
             if it["ai"]["group"] not in getattr(C, "DAILY_GROUPS", AI_GROUPS):
                 log(f"MIMO [{it['ai']['group']}] {it['title']}")
@@ -1580,7 +1600,7 @@ def select_alerts(st, items, active_events):
             if score < limit:
                 continue
         tok = tokens(it["title"])
-        if it.get("link") in seen_links:
+        if it.get("link") and it["link"] in seen_links:
             continue
         if any(similarity(tok, s) >= C.DUPLICATE_SIMILARITY for s in recent_sent + picked_tok):
             log(f"DUP  {it['title']}")
@@ -2054,6 +2074,8 @@ def morning_bias(st, items, all_events, local_now, record=True):
         sides = {"us100": mech([fut_chg.get("NQ=F"), fut_chg.get("ES=F")]), "us30": mech([fut_chg.get("YM=F")])}
         lines = [head, _bias_line("US100/US500", sides["us100"]), _bias_line("US30", sides["us30"])]
         note = "<i>AI teď není dostupná – bias jen podle futures (síla max. 5/10).</i>"
+    log(f"Bias: US100/US500 {sides['us100']['dir']} {sides['us100']['score']}/10, "
+        f"US30 {sides['us30']['dir']} {sides['us30']['score']}/10 ({'AI' if res else 'bez AI'}, {len(news)} titulků)")
     lines += [""] + tg_lines
     timed = [e for e in evs if not e.get("holiday")]
     if timed or any(e.get("holiday") for e in evs):
