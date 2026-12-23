@@ -55,6 +55,7 @@ GROUPS_RE = [(w, [re.compile(p, FLAGS_I) for p in pats]) for w, pats in C.KEYWOR
 NEG_RE = [re.compile(p, FLAGS_I) for p in C.NEGATIVE_PATTERNS]
 FALLBACK_SKIP_RE = re.compile(C.FALLBACK_SKIP, FLAGS_I) if getattr(C, "FALLBACK_SKIP", None) else None
 FALLBACK_KEEP_RE = re.compile(C.FALLBACK_KEEP, FLAGS_I) if getattr(C, "FALLBACK_KEEP", None) else None
+GOLD_NEWS_RE = re.compile(getattr(C, "GOLD_NEWS_PATTERN", r"\bgold\b"), FLAGS_I)
 NEG_EXEMPT_RE = re.compile(C.NEGATIVE_EXEMPT, FLAGS_I) if getattr(C, "NEGATIVE_EXEMPT", None) else None
 DATA_RE = re.compile(C.DATA_RELEASE_PATTERN, FLAGS_I)
 TAGS_RE = [(label, re.compile(p, FLAGS_I)) for label, p in C.ASSET_TAGS]
@@ -2040,29 +2041,39 @@ def bias_market_data(local_now, update=False, morning_ref=None):
     return ai, tg, fut_prices, fut_chg, fut_age
 
 
-def bias_news(st, items, local_now, start=None):
-    """Nejdůležitější titulky od start (výchozí: včerejší US uzavírka) – Google News + squawky + poslané zprávy."""
+_BIAS_POOL = {}  # titulky z Google News pro bias – sdílené indexy a zlatem v jednom běhu
+
+
+def bias_news(st, items, local_now, start=None, pattern=None, limit=None):
+    """Nejdůležitější titulky od start (výchozí: včerejší US uzavírka) – Google News + squawky + poslané zprávy.
+    pattern = jen titulky odpovídající regexu (např. zlato)."""
     start = start or last_us_close(local_now).astimezone(TZ)
-    pool = []
-    try:
-        pool += gnews_window(start, local_now, split=False)
-    except Exception as e:  # noqa: BLE001
-        log(f"Bias: Google News selhal: {e}")
+    key = int(start.timestamp()) // 60
+    if key not in _BIAS_POOL:
+        try:
+            _BIAS_POOL[key] = gnews_window(start, local_now, split=False)
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias: Google News selhal: {e}")
+            _BIAS_POOL[key] = []
+    pool = list(_BIAS_POOL[key])
     pool += [it for it in items or [] if (it.get("published") or 0) >= start.timestamp()]
     for w in st.get("week_log", []):
         if w["t"] >= start.timestamp():
             pool.append({"title": w["title"], "publisher": w.get("pub", ""), "published": w["t"]})
-    pool = [it for it in pool if (it.get("published") or 0) >= start.timestamp()]
+    pool = [it for it in pool if (it.get("published") or 0) >= start.timestamp()
+            and (pattern is None or pattern.search(it["title"]))]
+    min_score = 0 if pattern is not None else getattr(C, "DAY_DIGEST_MIN_SCORE", 5)
+    limit = limit or getattr(C, "MORNING_BIAS_NEWS_MAX", 40)
     out, toks = [], []
     for it in sorted(pool, key=lambda x: -score_item(x, [], relevance=False)[0]):
-        if score_item(it, [], relevance=False)[0] < getattr(C, "DAY_DIGEST_MIN_SCORE", 5):
+        if score_item(it, [], relevance=False)[0] < min_score:
             break
         tk = tokens(it["title"])
         if any(similarity(tk, t) >= C.DUPLICATE_SIMILARITY for t in toks):
             continue
         toks.append(tk)
         out.append(it)
-        if len(out) >= getattr(C, "MORNING_BIAS_NEWS_MAX", 40):
+        if len(out) >= limit:
             break
     return sorted(out, key=lambda x: x.get("published") or 0)
 
@@ -2199,6 +2210,172 @@ def morning_bias(st, items, all_events, local_now, record=True, update=False):
     return "\n".join(lines)
 
 
+GOLD_PROMPT = """You are a gold (XAUUSD) analyst for a day trader whose positions usually last 4-10 hours. \
+It is {now} Central European time.
+{mode}
+Decide the more likely direction of gold for TODAY, measured from now until 22:00 CET, and how strong your \
+conviction is. Use ONLY the data below. Main drivers of gold intraday: the US dollar (DXY, EUR/USD, USD/JPY), \
+US Treasury yields (rising yields = headwind), Fed rate expectations, US data surprises, safe-haven demand \
+(geopolitics, wars, sanctions, risk-off in stocks, VIX), central-bank buying, silver as confirmation, trend / \
+momentum and how stretched the price is versus its averages and recent high.
+
+Rules:
+- "dir" is always "bull" or "bear", never neutral.
+- "score" 0-10 = conviction. 1-3 = weak or mixed signals, 4-6 = moderate, 7-8 = strong and aligned signals, \
+9-10 = rare overwhelming situation. Do not exaggerate - most days are 3-6.
+- A move that already happened is not by itself a reason for continuation; judge follow-through vs a fade.
+- Base every reason on the concrete numbers or headlines given. Do not invent facts.
+
+Return ONLY a JSON object:
+{{"xau": {{"dir": "bull", "score": 5}},
+ "reasons": ["3-5 short bullet points in Czech, each with a concrete number or headline"],
+ "risk": "one short Czech sentence: the main risk that could flip the gold bias today (with CET time if scheduled)"}}
+
+DATA
+{data}
+"""
+
+GOLD_MODE_MORNING = "This is the MORNING gold bias (sent at 08:00 CET, London open is 09:00).\n"
+GOLD_MODE_UPDATE = """This is the UPDATE before the New York open (US stocks open 15:30 CET). This morning's \
+gold bias was:
+{morning}
+Re-evaluate from scratch for the period from now until 22:00 CET. Keep the morning call if the new data support \
+it, change the score or direction if they do not. In "reasons" focus on what CHANGED since the morning: \
+released US data (actual vs forecast), the dollar and yields since the morning, gold since the morning, \
+new headlines.
+"""
+
+
+def gold_market_data(local_now, update=False, morning_ref=None):
+    """Data pro bias zlata: (řádky pro AI, řádky pro Telegram, {symbol: cena}, stáří dat v h)."""
+    close_ts = last_us_close(local_now).timestamp()
+    sym = getattr(C, "GOLD_BIAS_SYMBOL", "GC=F")
+    ai, tg = [], []
+    d = since_close(sym, close_ts)
+    ref = (morning_ref or {}).get(sym)
+    since_m = (d["last"] / ref - 1) * 100 if ref else None
+    ai.append(f"Gold futures {d['last']:.1f} $: since yesterday's US close (22:00 CET) {_pct(d['chg'], 2)}"
+              + (f", since this morning's bias {_pct(since_m, 2)}" if since_m is not None else ""))
+    tg.append(f"<b>Zlato:</b> {_num_cz(d['last'], 0)} $ · od uzavírky {_pct(d['chg'])}"
+              + (f" · od rána {_pct(since_m)}" if since_m is not None else ""))
+    prices, age = {sym: d["last"]}, d["age"]
+
+    rows = []
+    for name, s in getattr(C, "GOLD_BIAS_RELATED", []):
+        try:
+            rows.append((name, since_close(s, close_ts)["chg"]))
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias zlata {s}: {e}")
+    if rows:
+        ai.append("Since yesterday's US close: " + ", ".join(f"{n} {_pct(c, 2)}" for n, c in rows))
+        tg.append("<b>Od uzavírky:</b> " + " · ".join(f"{n} {_pct(c)}" for n, c in rows))
+
+    rows = []
+    for name, s, kind in getattr(C, "MORNING_BIAS_DAILY", []):
+        try:
+            bars, _ = _yahoo_chart(s, "5d", "1d")
+            last, prev = bars[-1][1], bars[-2][1]
+            if kind == "yield":
+                rows.append((f"{name} {_num_cz(last)} %", f"{(last - prev) * 100:+.0f} bp".replace("-", "−")))
+            else:
+                rows.append((f"{name} {_num_cz(last, 1)}", _pct((last / prev - 1) * 100)))
+        except Exception as e:  # noqa: BLE001
+            log(f"Bias zlata {s}: {e}")
+    if rows:
+        ai.append("Latest quote (change vs previous close): " + ", ".join(f"{a} ({b})" for a, b in rows))
+        tg.append("<b>Výnosy / VIX:</b> " + " · ".join(f"{a} ({b})" for a, b in rows))
+
+    try:
+        bars, _ = _yahoo_chart(sym, "6mo", "1d")
+        cl = [c for _t, c in bars]
+        if len(cl) >= 50:
+            last = cl[-1]
+            ma20, ma50, hi = sum(cl[-20:]) / 20, sum(cl[-50:]) / 50, max(cl)
+            ai.append(f"Gold trend (daily closes): {'above' if last > ma20 else 'below'} 20d avg ({ma20:.0f}), "
+                      f"{'above' if last > ma50 else 'below'} 50d avg ({ma50:.0f}), last 5 days "
+                      f"{_pct((last / cl[-6] - 1) * 100, 2)}, {_pct((last / hi - 1) * 100, 2)} from the 6-month high ({hi:.0f})")
+            tg.append(f"<b>Trend:</b> {'nad' if last > ma20 else 'pod'} 20d průměrem, "
+                      f"{'nad' if last > ma50 else 'pod'} 50d · 5 dní {_pct((last / cl[-6] - 1) * 100)} · "
+                      f"od 6M maxima {_pct((last / hi - 1) * 100)}")
+    except Exception as e:  # noqa: BLE001
+        log(f"Bias zlata trend: {e}")
+    return ai, tg, prices, age
+
+
+def gold_bias(st, items, all_events, local_now, record=True, update=False):
+    """🥇 Bias pro XAUUSD (ráno / před otevřením NY). Zprávy o zlatě se neposílají, jen vstupují do analýzy.
+    Vrací text zprávy, nebo None (trh zavřený)."""
+    today = local_now.date()
+    entry = _today_bias(st, local_now)
+    morning = (entry or {}).get("gold") if update else None
+    ai_lines, tg_lines, prices, age = gold_market_data(local_now, update, (morning or {}).get("ref"))
+    if age is not None and age > 4:
+        log(f"Bias zlata: futures se neobchodují ({age:.1f} h) – trh zavřený, neposílám")
+        return None
+    evs = [e for e in daily_only(all_events) if event_date(e) == today]
+    if update and evs:
+        evs = with_actuals(evs, local_now)
+    cal_ai = []
+    for e in evs:
+        when = "all day" if e["all_day"] or e.get("holiday") else datetime.fromtimestamp(e["ts"], TZ).strftime("%H:%M")
+        act = f", ACTUAL {e['actual']}" if e.get("actual") else ""
+        cal_ai.append(f"- {when} {e['country']} {e['title']}{' (holiday)' if e.get('holiday') else ''} "
+                      f"(forecast {e.get('forecast') or '-'}, previous {e.get('previous') or '-'}{act})")
+    start = None
+    if update:
+        src = entry if entry and entry.get("us100") else morning  # stejné okno jako indexy → sdílené zprávy
+        start = datetime.fromtimestamp(src["t"], TZ) if src else \
+            local_now.replace(hour=getattr(C, "MORNING_BIAS_HOUR", 8), minute=0, second=0, microsecond=0)
+    gold_news = bias_news(st, items, local_now, start=start, pattern=GOLD_NEWS_RE,
+                          limit=getattr(C, "GOLD_BIAS_NEWS_MAX", 20))
+    macro = [it for it in bias_news(st, items, local_now, start=start, limit=15)
+             if it["title"] not in {g["title"] for g in gold_news}]
+    fmt = lambda it: (f"- {datetime.fromtimestamp(it['published'], TZ).strftime('%a %H:%M') if it.get('published') else ''} "
+                      f"[{it.get('publisher') or ''}] {it['title']}")
+    data = "\n".join(ai_lines
+                     + ["", "Today's scheduled US events (CET):"] + (cal_ai or ["- none"])
+                     + ["", "Gold-related headlines (CET):"] + ([fmt(i) for i in gold_news] or ["- none"])
+                     + ["", "Other important macro / market headlines (CET):"] + ([fmt(i) for i in macro] or ["- none"]))
+    if update:
+        m = (f"XAUUSD {morning['xau']['dir']} {morning['xau']['score']}/10. Morning reasons: "
+             + " | ".join(morning.get("reasons") or [])) if morning else "(no morning gold bias today)"
+        mode = GOLD_MODE_UPDATE.format(morning=m)
+    else:
+        mode = GOLD_MODE_MORNING
+    res = None
+    raw = call_claude(GOLD_PROMPT.format(now=local_now.strftime("%A %d.%m.%Y %H:%M"), mode=mode, data=data),
+                      max_tokens=1000, model=getattr(C, "MORNING_BIAS_MODEL", None))
+    if raw:
+        try:
+            res = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+        except ValueError as e:
+            log(f"Bias zlata: nečitelná odpověď AI ({e}): {raw[:200]}")
+    if not res or not isinstance(res.get("xau"), dict):
+        raise RuntimeError("AI nedostupná – zkusím příště")  # bez AI se bias zlata neposílá
+    side = _bias_side(res["xau"])
+    reasons = [str(r) for r in (res.get("reasons") or [])][:5]
+    log(f"Bias zlata{' 15:15' if update else ''}: {side['dir']} {side['score']}/10 "
+        f"({len(gold_news)} zpráv o zlatě, {len(macro)} makro)")
+    date_s = f"{CZ_DAYS[today.weekday()]} {today.day}. {today.month}."
+    head = (f"🥇 <b>XAUUSD – bias před otevřením NY – {date_s} {local_now.strftime('%H:%M')}</b>" if update
+            else f"🥇 <b>XAUUSD – ranní bias – {date_s}</b>")
+    lines = [head, _bias_line("XAUUSD", side, morning and morning["xau"])]
+    if reasons:
+        lines += ["", f"<b>{'Co se změnilo od rána' if update else 'Proč'}:</b>"] + [f"• {html.escape(r)}" for r in reasons]
+    if res.get("risk"):
+        lines += ["", f"⚠️ <b>Riziko:</b> {html.escape(str(res['risk']))}"]
+    lines += [""] + tg_lines
+    lines += ["", "<i>Směr = emoji, číslo = síla signálu (0–3 slabý ≈ skoro neutrál, 4–6 střední, 7–8 silný). "
+                  "Platí od teď do 22:00, večer porovnám se skutečností.</i>"]
+    if record:
+        rec = {"t": time.time(), "ref": prices, "xau": side, "reasons": reasons}
+        if entry is None:
+            entry = {"date": today.isoformat()}
+            st.setdefault("bias_log", []).append(entry)
+        entry["gold_update" if update else "gold"] = rec
+    return "\n".join(lines)
+
+
 def _bias_hit(side, chg):
     return (chg > 0) == (side["dir"] == "bull")
 
@@ -2220,7 +2397,20 @@ def _bias_result(rec, close):
         res["us100"] = sum(big) / len(big)
     if "YM=F" in chg:
         res["us30"] = chg["YM=F"]
+    gold = getattr(C, "GOLD_BIAS_SYMBOL", "GC=F")
+    if gold in chg:
+        res["xau"] = chg[gold]
     return res
+
+
+BIAS_KEYS = (("us100", "US100/US500"), ("us30", "US30"), ("xau", "XAUUSD"))
+
+
+def _bias_recs(entry):
+    """[(záznam, "ráno" | "15:15")] – indexy i zlato z jednoho dne."""
+    out = [(entry, "ráno")] if entry.get("us100") else []
+    out += [(entry[k], t) for k, t in (("update", "15:15"), ("gold", "ráno"), ("gold_update", "15:15")) if entry.get(k)]
+    return out
 
 
 def bias_eval_lines(st, local_now):
@@ -2230,15 +2420,15 @@ def bias_eval_lines(st, local_now):
     if not entry or close.astimezone(TZ).date() != local_now.date():
         return []
     out = []
-    for rec, title in ((entry if entry.get("us100") else None, "ráno"), (entry.get("update"), "15:15")):
-        if not rec or not rec.get("ref"):
+    for rec, title in _bias_recs(entry):
+        if not rec.get("ref"):
             continue
         res = _bias_result(rec, close)
         if not res:
             continue
         rec["res"] = res
-        for key, label in (("us100", "US100/US500"), ("us30", "US30")):
-            if key in res:
+        for key, label in BIAS_KEYS:
+            if key in res and key in rec:
                 side = rec[key]
                 icon, word = _side_word(side)
                 ok = "✅" if _bias_hit(side, res[key]) else "❌"
@@ -2253,10 +2443,9 @@ def bias_week_line(st, monday):
     """Úspěšnost biasu za týden (do sobotních Novinek týdne)."""
     week = [b for b in st.get("bias_log", []) if b["date"] >= monday.date().isoformat()]
     parts = []
-    for title, recs in (("ráno", [b for b in week if b.get("res")]),
-                        ("15:15", [b["update"] for b in week if (b.get("update") or {}).get("res")])):
-        for key, label in (("us100", "US100/US500"), ("us30", "US30")):
-            rows = [r for r in recs if key in r["res"]]
+    for key, label in BIAS_KEYS:
+        for title in ("ráno", "15:15"):
+            rows = [r for b in week for r, t in _bias_recs(b) if t == title and key in (r.get("res") or {}) and key in r]
             if rows:
                 hits = sum(_bias_hit(r[key], r["res"][key]) for r in rows)
                 parts.append(f"{title} {label} {hits}/{len(rows)}")
@@ -2407,6 +2596,29 @@ def bias_task(st, items, events, local_now, tg, silent):
         log(f"Ranní bias selhal (zkusím příště): {e}")
 
 
+def gold_bias_task(st, items, events, local_now, tg, silent, update=False):
+    """🥇 Bias pro XAUUSD – ráno (spolu s indexy) a před otevřením NY (15:15)."""
+    if not getattr(C, "GOLD_BIAS", False):
+        return
+    today = local_now.date().isoformat()
+    key = "gold_update_date" if update else "gold_bias_date"
+    hm = (local_now.hour, local_now.minute)
+    start = tuple(getattr(C, "BIAS_UPDATE_TIME", (15, 15))) if update else (getattr(C, "MORNING_BIAS_HOUR", 8), 0)
+    until = tuple(getattr(C, "BIAS_UPDATE_UNTIL", (15, 50))) if update else (getattr(C, "MORNING_BIAS_UNTIL", 11), 0)
+    if (st.get(key) == today or local_now.weekday() not in getattr(C, "MORNING_BIAS_DAYS", [0, 1, 2, 3, 4])
+            or hm < start):
+        return
+    if hm >= until:
+        st[key] = today
+        return
+    try:
+        msg = gold_bias(st, items, events, local_now, update=update)
+        if msg is None or tg.send(msg, silent=silent):
+            st[key] = today
+    except Exception as e:  # noqa: BLE001
+        log(f"Bias zlata selhal (zkusím příště): {e}")
+
+
 def bias_update_task(st, items, events, local_now, tg, silent):
     """🧭 Aktualizace biasu před otevřením US trhu (po–pá, BIAS_UPDATE_TIME)."""
     today = local_now.date().isoformat()
@@ -2464,9 +2676,17 @@ def run(args):
         if args.bias:
             tg.send(morning_bias(st, items, events, local_now)
                     or "🧭 Ranní bias: US trh je dnes zavřený (futures se neobchodují).")
+            if getattr(C, "GOLD_BIAS", False):
+                msg = gold_bias(st, items, events, local_now)
+                if msg:
+                    tg.send(msg)
         if args.bias_update:
             tg.send(morning_bias(st, items, events, local_now, update=True)
                     or "🧭 Bias před otevřením: US trh je dnes zavřený (futures se neobchodují).")
+            if getattr(C, "GOLD_BIAS", False):
+                msg = gold_bias(st, items, events, local_now, update=True)
+                if msg:
+                    tg.send(msg)
         if args.evening:
             msg = evening_summary(daily_only(events), local_now, with_markets=True)
             tg.send(msg or "📅 Večerní přehled: nic k odeslání.")
@@ -2502,7 +2722,9 @@ def run(args):
 
     active = calendar_tasks(st, events, local_now, tg, silent)
     bias_task(st, items, events, local_now, tg, silent)
+    gold_bias_task(st, items, events, local_now, tg, silent)
     bias_update_task(st, items, events, local_now, tg, silent)
+    gold_bias_task(st, items, events, local_now, tg, silent, update=True)
     picked = select_alerts(st, items, active)
 
     if picked:

@@ -453,6 +453,15 @@ BIAS_UPDATE = True
 BIAS_UPDATE_TIME = (15, 15)      # (hodina, minuta) místního času
 BIAS_UPDATE_UNTIL = (15, 50)     # když do té doby nevyjde, dnes se už neposílá
 BIAS_UPDATE_EUROPE = [("DAX", "^GDAXI"), ("Euro Stoxx 50", "^STOXX50E")]
+# 🥇 Bias pro XAUUSD – stejně jako indexy: ráno (MORNING_BIAS_HOUR) a před otevřením NY (BIAS_UPDATE_TIME).
+# Zprávy o zlatě se během dne neposílají – bot je čte jen pro tuto analýzu. Vypnout = False.
+GOLD_BIAS = True
+GOLD_BIAS_SYMBOL = "GC=F"        # zlaté futures (COMEX) – pohyb odpovídá XAUUSD
+GOLD_BIAS_RELATED = [("Stříbro", "SI=F"), ("DXY", "DX-Y.NYB"), ("EUR/USD", "EURUSD=X"),
+                     ("USD/JPY", "JPY=X"), ("US500 fut.", "ES=F"), ("Ropa WTI", "CL=F")]
+GOLD_BIAS_NEWS_MAX = 20          # kolik zpráv o zlatě dostane AI (+ 15 hlavních makro zpráv)
+GOLD_NEWS_PATTERN = (r"\bgold\b|\bbullion\b|\bXAU|\bprecious metals?\b|\bsilver\b|\bsafe[- ]haven\b|"
+                     r"\bcentral banks?\b.*\b(buy\w*|purchas\w*|reserves?)\b|\bPBO?C\b.*\bgold|\bSPDR Gold\b|\bGLD\b")
 
 # Souhrn zpráv dne po kategoriích – po zavření US trhu (22:00), po–pá.
 # Bere titulky top agentur z Google News za celý den, vybere nejdůležitější podle skóre.
