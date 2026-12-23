@@ -1888,6 +1888,27 @@ morning: released data (actual vs forecast), premarket moves, futures since the 
 """
 
 
+BIAS_JSON_RULE = ("\nInside JSON strings never use the double-quote character; for quotes use „…“ or single quotes. "
+                  "Output must be valid JSON.\n")
+
+
+def ai_json(prompt, max_tokens=1200, model=None):
+    """Claude → JSON objekt. Při nečitelné odpovědi jednou zopakuje s upozorněním. None = AI nedostupná."""
+    for attempt in range(2):
+        raw = call_claude(prompt + BIAS_JSON_RULE, max_tokens=max_tokens, model=model)
+        if not raw:
+            return None
+        try:
+            obj = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError as e:
+            log(f"AI: nečitelná odpověď (pokus {attempt + 1}: {e}): {raw[:160]!r}")
+        prompt += ("\n\nYOUR PREVIOUS ANSWER WAS NOT VALID JSON:\n" + raw[:3000]
+                   + "\n\nReturn the same content again as strictly valid JSON only.")
+    return None
+
+
 def _yahoo_chart(symbol, rng, interval, prepost=False):
     """[(ts, close)] + meta z Yahoo grafu."""
     q = f"range={rng}&interval={interval}" + ("&includePrePost=true" if prepost else "")
@@ -2156,14 +2177,8 @@ def morning_bias(st, items, all_events, local_now, record=True, update=False):
         mode = BIAS_MODE_UPDATE.format(morning=m)
     else:
         mode = BIAS_MODE_MORNING
-    res = None
-    raw = call_claude(BIAS_PROMPT.format(now=local_now.strftime("%A %d.%m.%Y %H:%M"), mode=mode, data=data),
-                      max_tokens=1200, model=getattr(C, "MORNING_BIAS_MODEL", None))
-    if raw:
-        try:
-            res = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
-        except ValueError as e:
-            log(f"Bias: nečitelná odpověď AI ({e}): {raw[:200]}")
+    res = ai_json(BIAS_PROMPT.format(now=local_now.strftime("%A %d.%m.%Y %H:%M"), mode=mode, data=data),
+                  max_tokens=1200, model=getattr(C, "MORNING_BIAS_MODEL", None))
     date_s = f"{CZ_DAYS[today.weekday()]} {today.day}. {today.month}."
     head = (f"🧭 <b>Bias před otevřením – {date_s} {local_now.strftime('%H:%M')}</b>" if update
             else f"🧭 <b>Ranní bias – {date_s}</b>")
@@ -2342,14 +2357,8 @@ def gold_bias(st, items, all_events, local_now, record=True, update=False):
         mode = GOLD_MODE_UPDATE.format(morning=m)
     else:
         mode = GOLD_MODE_MORNING
-    res = None
-    raw = call_claude(GOLD_PROMPT.format(now=local_now.strftime("%A %d.%m.%Y %H:%M"), mode=mode, data=data),
-                      max_tokens=1000, model=getattr(C, "MORNING_BIAS_MODEL", None))
-    if raw:
-        try:
-            res = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
-        except ValueError as e:
-            log(f"Bias zlata: nečitelná odpověď AI ({e}): {raw[:200]}")
+    res = ai_json(GOLD_PROMPT.format(now=local_now.strftime("%A %d.%m.%Y %H:%M"), mode=mode, data=data),
+                  max_tokens=1000, model=getattr(C, "MORNING_BIAS_MODEL", None))
     if not res or not isinstance(res.get("xau"), dict):
         raise RuntimeError("AI nedostupná – zkusím příště")  # bez AI se bias zlata neposílá
     side = _bias_side(res["xau"])
@@ -2665,7 +2674,7 @@ def run(args):
             return
 
     if getattr(args, "value", False) or getattr(args, "evening", False) or getattr(args, "bias", False) \
-            or getattr(args, "bias_update", False) \
+            or getattr(args, "bias_update", False) or getattr(args, "gold_bias", False) \
             or getattr(args, "digest", False) or getattr(args, "glossary", False):
         if args.value:
             tg.send(morning_value_text(local_now) or "💰 Data za včerejšek zatím nejsou k dispozici.")
@@ -2680,6 +2689,9 @@ def run(args):
                 msg = gold_bias(st, items, events, local_now)
                 if msg:
                     tg.send(msg)
+        if args.gold_bias:  # jen ukázka – nezapisuje se do vyhodnocení
+            tg.send(gold_bias(st, items, events, local_now, record=False)
+                    or "🥇 XAUUSD bias: trh se zlatem je teď zavřený.")
         if args.bias_update:
             tg.send(morning_bias(st, items, events, local_now, update=True)
                     or "🧭 Bias před otevřením: US trh je dnes zavřený (futures se neobchodují).")
@@ -2785,6 +2797,7 @@ def main():
     ap.add_argument("--evening", action="store_true", help="pošle večerní přehled (trhy + zítřek) hned")
     ap.add_argument("--bias", action="store_true", help="pošle ranní 🧭 bias pro indexy hned")
     ap.add_argument("--setup-bot", action="store_true", help="nastaví botovi jméno a profilovou fotku")
+    ap.add_argument("--gold-bias", action="store_true", help="pošle ukázku 🥇 biasu pro XAUUSD hned (bez zápisu)")
     ap.add_argument("--bias-update", action="store_true", help="pošle 🧭 bias před otevřením (15:15) hned")
     ap.add_argument("--digest", action="store_true", help="pošle souhrn zpráv dne po kategoriích hned")
     ap.add_argument("--glossary", action="store_true", help="pošle nedělní slovníček zkratek hned")
